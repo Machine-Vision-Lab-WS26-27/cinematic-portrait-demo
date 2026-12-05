@@ -120,12 +120,14 @@ export class ModelHost {
     this.backend = "wasm";
   }
 
-  /** modulePath relativ zu js/, wasmBinary: die schon geladene .wasm-Datei. */
-  async init({ modulePath, wasmBinary, preferGpu }) {
+  /**
+   * modulePath relativ zu js/, wasmBinary: die schon geladene .wasm-Datei, numThreads: Prozessor-
+   * Threads für WebAssembly (mehr als einer nur mit Cross-Origin-Isolation, siehe coi-sw.js).
+   */
+  async init({ modulePath, wasmBinary, preferGpu, numThreads = 1 }) {
     ort = await import(modulePath);
     ort.env.wasm.wasmBinary = wasmBinary;
-    // Mehrere Threads gehen nur mit Cross-Origin-Isolation, die GitHub Pages nicht bietet.
-    ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
+    ort.env.wasm.numThreads = self.crossOriginIsolated ? numThreads : 1;
     ort.env.logLevel = "warning";
     this.backend = preferGpu && (await hasWebGPU()) ? "webgpu" : "wasm";
     return this.backend;

@@ -103,6 +103,35 @@ const downloadText = (e) =>
 
 // ---------------------------------------------------------------- Start
 
+/**
+ * Mehrere Prozessorkerne für WebAssembly. Das geht nur mit Cross-Origin-Isolation, die Header dafür
+ * setzt coi-sw.js. Beim allerersten Aufruf ist der Service Worker noch nicht aktiv, dann lädt die
+ * Seite einmal neu. Klappt es nicht (z. B. ohne Service Worker im privaten Modus), läuft die Demo
+ * mit einem Kern weiter. ?singlethread schaltet das zum Vergleichen ab.
+ */
+async function ensureIsolation() {
+  if (self.crossOriginIsolated || !("serviceWorker" in navigator) || QUERY.has("singlethread")) return;
+  try {
+    await navigator.serviceWorker.register("coi-sw.js");
+    await navigator.serviceWorker.ready;
+  } catch (e) {
+    console.warn("Kein Service Worker, WebAssembly rechnet mit einem Kern:", e);
+    return;
+  }
+  if (sessionStorage.getItem("coi-reload")) return; // schon einmal neu geladen, nicht im Kreis laufen
+  sessionStorage.setItem("coi-reload", "1");
+  location.reload();
+  await new Promise(() => {}); // bis zum Neuladen nichts weiter tun
+}
+
+/** Prozessor-Threads für onnxruntime im Haupt-Thread und im Worker. */
+function threadCounts() {
+  if (!self.crossOriginIsolated || QUERY.has("singlethread")) return { main: 1, worker: 1 };
+  const cores = navigator.hardwareConcurrency || 2;
+  const main = Math.max(1, Math.min(4, Math.floor(cores / 2)));
+  return { main, worker: Math.max(1, Math.min(4, cores - main - 1)) };
+}
+
 async function prepare() {
   if (!window.isSecureContext) {
     showMsg(CAMERA_TEXT.insecure);
@@ -216,13 +245,14 @@ async function setupModels(bytes) {
   const ortFiles = ORT_FILES[app.gpu ? "webgpu" : "wasm"];
   const wasmBinary = bytes[ortFiles.wasm];
   const args = { modulePath: ortFiles.module, wasmBinary, preferGpu: app.gpu };
+  app.threads = threadCounts();
   const main = new ModelHost();
-  const mainBackend = await main.init(args);
+  const mainBackend = await main.init({ ...args, numThreads: app.threads.main });
 
   let worker = null;
   try {
     worker = new WorkerHost();
-    const workerBackend = await withTimeout(worker.init(args), 30000);
+    const workerBackend = await withTimeout(worker.init({ ...args, numThreads: app.threads.worker }), 30000);
     if (workerBackend !== mainBackend) throw new Error(`Worker hat nur ${workerBackend}`);
   } catch (e) {
     console.warn("Alle Modelle im Haupt-Thread:", e);
@@ -235,7 +265,9 @@ async function setupModels(bytes) {
     app.backends[name] = await app.placement[name].load(name, bytes[MODEL_FILES[name]]);
   }
   const where = (name) => BACKEND[app.backends[name]] + (app.placement[name] === worker ? " im Worker" : "");
-  el.placement.textContent = `RVM: ${where("rvm")} · Segmentierung: ${where("seg")} · Tiefe: ${where("depth")}`;
+  el.placement.textContent =
+    `RVM: ${where("rvm")} · Segmentierung: ${where("seg")} · Tiefe: ${where("depth")} · ` +
+    `Prozessor-Threads: ${app.threads.main}${worker ? ` + ${app.threads.worker} im Worker` : ""}`;
   const allGpu = Object.values(app.backends).every((b) => b === "webgpu");
   el.backendPill.textContent = allGpu ? "WebGPU" : app.backends.rvm === "webgpu" ? "WebGPU + WASM" : "WebAssembly";
   if (!app.gpu) toast("WebGPU fehlt: Die Demo läuft, aber langsamer.", 6000);
@@ -573,6 +605,7 @@ el.lightBtn.addEventListener("click", () => {
 el.switchBtn.addEventListener("click", switchCamera);
 el.copyBtn.addEventListener("click", copyStats);
 el.startBtn.addEventListener("click", start);
+await ensureIsolation();
 // Wie in der Python-App: h = Tiefe, m = Maske
 document.addEventListener("keydown", (e) => {
   if (el.live.hidden || e.target instanceof HTMLInputElement) return;
