@@ -144,7 +144,8 @@ const multiThread = () => self.crossOriginIsolated && !QUERY.has("singlethread")
 function threadCounts() {
   if (!multiThread()) return { rvm: 1, aux: 1 };
   const cores = navigator.hardwareConcurrency || 2;
-  const rvm = Math.max(1, Math.min(4, Math.floor(cores / 2)));
+  const forced = Number(QUERY.get("threads")); // zum Ausprobieren, z. B. ?threads=2
+  const rvm = forced > 0 ? Math.min(forced, cores) : Math.max(1, Math.min(4, Math.floor(cores / 2)));
   return { rvm, aux: Math.max(1, Math.min(3, Math.floor(cores / 4))) };
 }
 
@@ -334,14 +335,16 @@ async function warmUp() {
   const vw = el.video.videoWidth;
   const vh = el.video.videoHeight;
   const rvm = app.placement.rvm;
+  // Schnellste der Läufe ab dem dritten: Der erste nutzt den Startzustand, und die ersten Läufe
+  // überhaupt sind langsamer (Threads starten, JIT, Speicher). Ausreißer nach oben zählen so nicht.
   const runRvm = async (cfg, n) => {
-    let ms = 0;
+    const times = [];
     for (let i = 0; i < n; i++) {
       const input = { rgba: new Uint8ClampedArray(cfg.w * cfg.h * 4), w: cfg.w, h: cfg.h, ratio: cfg.ratio };
-      ms = (await rvm.run("rvm", input)).ms;
+      times.push((await rvm.run("rvm", input)).ms);
     }
     await rvm.reset("rvm");
-    return ms;
+    return Math.min(...times.slice(Math.min(2, n - 1)));
   };
   const px = (c) => c.w * c.h;
   const small = sizesFor(vw, vh, LEVELS.length - 1);
@@ -355,8 +358,8 @@ async function warmUp() {
     while (probing) await aux.run(name, { rgba: new Uint8ClampedArray(w * h * 4), w, h }).catch(() => {});
   };
   const background = probing ? [keepBusy("seg", probe.seg), keepBusy("depth", probe.depth)] : [];
-  const smallMs = await runRvm(small, 3);
-  const probeMs = await runRvm(probe, 3);
+  const smallMs = await runRvm(small, 5);
+  const probeMs = await runRvm(probe, 4);
   probing = false;
   void background;
   let perPixel = (probeMs - smallMs) / (px(probe) - px(small));
@@ -488,12 +491,53 @@ async function waitVisible() {
   while (document.hidden) await new Promise((r) => document.addEventListener("visibilitychange", r, { once: true }));
 }
 
+/** Kamerabild holen und Segmentierung bzw. Tiefe anstoßen. Ergebnis: Bild und Eingabe für RVM. */
+function capture(cfg, frameIndex) {
+  const t0 = performance.now();
+  const { ctx } = canvases.frame;
+  ctx.drawImage(el.video, 0, 0, cfg.w, cfg.h);
+  const frame = ctx.getImageData(0, 0, cfg.w, cfg.h);
+  if (frameIndex % cfg.segEvery === 0 || !app.segReady) schedule("seg", cfg.seg);
+  if (frameIndex % cfg.depthEvery === 0) schedule("depth", cfg.depth);
+  // Kopie, weil das Bild an den Worker übergeben wird und hier noch angezeigt werden soll
+  const input = { rgba: new Uint8ClampedArray(frame.data), w: cfg.w, h: cfg.h, ratio: cfg.ratio };
+  const ms = performance.now() - t0;
+  app.captureMs = app.captureMs ? 0.85 * app.captureMs + 0.15 * ms : ms;
+  return { frame, input };
+}
+
+/** Auf das RVM-Ergebnis eines Bilds warten und dieses Bild anzeigen. */
+async function finish(job) {
+  try {
+    const r = await job.result;
+    app.renderer.uploadFrame(job.frame);
+    app.renderer.uploadMask(app.renderer.rvmTex, r.data, r.w, r.h);
+    if (!app.haveFrame) {
+      app.haveFrame = true;
+      app.levelChangedAt = performance.now();
+    }
+    note("rvm", r.ms);
+    requestRender();
+  } catch (e) {
+    modelError("rvm", e);
+    await sleep(300);
+  }
+}
+
+/**
+ * Hauptschleife als kleine Pipeline: Während RVM an Bild n rechnet, wird Bild n + 1 schon geholt und
+ * vorbereitet, und zwar möglichst spät (kurz bevor RVM voraussichtlich fertig ist), damit es frisch
+ * bleibt. RVM selbst rechnet weiter streng nacheinander, sein Zustand braucht die Reihenfolge.
+ */
 async function loop() {
   const clock = new FrameClock(el.video);
   let seq = 0;
   let frameIndex = 0;
+  let job = null;
   for (;;) {
     if (document.hidden) {
+      if (job) await finish(job);
+      job = null;
       await waitVisible();
       // iOS beendet die Kamera oft im Hintergrund
       const track = app.stream?.getVideoTracks()[0];
@@ -507,39 +551,24 @@ async function loop() {
       app.cfg = null;
       continue;
     }
+    if (job) {
+      const wait = app.stats.rvm.ms - (app.captureMs ?? 0) - 10 - (performance.now() - job.sentAt);
+      if (wait > 0) await sleep(wait);
+    }
     seq = await clock.after(seq);
     if (app.switching) continue;
+    const vw = el.video.videoWidth;
+    const vh = el.video.videoHeight;
+    if (job && app.cfg?.key !== `${vw}x${vh}:${app.level}`) {
+      await finish(job); // neue Größe: erst das alte Bild fertig anzeigen, dann umstellen
+      job = null;
+    }
     const cfg = configure();
     if (!cfg) continue;
 
-    const t0 = performance.now();
-    const { ctx } = canvases.frame;
-    ctx.drawImage(el.video, 0, 0, cfg.w, cfg.h);
-    const frame = ctx.getImageData(0, 0, cfg.w, cfg.h);
-    const i = frameIndex++;
-
-    // Kopie, weil das Bild an den Worker übergeben wird und hier noch angezeigt werden soll
-    const input = { rgba: new Uint8ClampedArray(frame.data), w: cfg.w, h: cfg.h, ratio: cfg.ratio };
-    const rvm = app.placement.rvm.run("rvm", input);
-    if (i % cfg.segEvery === 0 || !app.segReady) schedule("seg", cfg.seg);
-    if (i % cfg.depthEvery === 0) schedule("depth", cfg.depth);
-    try {
-      const r = await rvm;
-      app.renderer.uploadFrame(frame);
-      app.renderer.uploadMask(app.renderer.rvmTex, r.data, r.w, r.h);
-      if (!app.haveFrame) {
-        app.haveFrame = true;
-        app.levelChangedAt = performance.now();
-      }
-      note("rvm", r.ms);
-      // Rechenzeit eines Bilds (Kamerabild holen bis RVM fertig), ohne Warten auf die Kamera
-      const frameMs = performance.now() - t0;
-      app.frameMs = app.frameMs ? 0.85 * app.frameMs + 0.15 * frameMs : frameMs;
-      requestRender();
-    } catch (e) {
-      modelError("rvm", e);
-      await sleep(300);
-    }
+    const next = capture(cfg, frameIndex++);
+    if (job) await finish(job);
+    job = { frame: next.frame, result: app.placement.rvm.run("rvm", next.input), sentAt: performance.now() };
   }
 }
 
@@ -583,7 +612,7 @@ function updateStats() {
   const recent = app.fpsHistory.slice(-5);
   const avg = recent.reduce((a, b) => a + b, 0) / recent.length;
   const lower = app.level < LEVELS.length - 1;
-  const computeBound = app.frameMs > 800 / MIN_FPS;
+  const computeBound = app.stats.rvm.ms > 800 / MIN_FPS;
   if (app.autoQuality && lower && computeBound && recent.length === 5 && now - app.levelChangedAt > 8000 && avg < MIN_FPS) {
     setLevel(app.level + 1);
   }
@@ -603,7 +632,7 @@ async function copyStats() {
         `gewählt „${LEVELS[w.level].name}“ (geschätzt ${Math.round(w.estimate)} ms, gemessen ${Math.round(w.rvmMs)} ms)`
       : "Start: –",
     `Qualität: ${LEVELS[app.level].name} (${app.autoQuality ? "automatisch" : "von Hand"}), Arbeitsauflösung ${app.cfg?.w} × ${app.cfg?.h}`,
-    `FPS (Mittel der letzten ${app.fpsHistory.length} s): ${num(avg, 1)}, Rechenzeit pro Bild ${Math.round(app.frameMs ?? 0)} ms`,
+    `FPS (Mittel der letzten ${app.fpsHistory.length} s): ${num(avg, 1)}, Kamerabild vorbereiten ${Math.round(app.captureMs ?? 0)} ms`,
     `Rechenzeit: RVM ${Math.round(app.stats.rvm.ms)} ms, Segmentierung ${Math.round(app.stats.seg.ms)} ms, Tiefe ${Math.round(app.stats.depth.ms)} ms`,
   ].join("\n");
   try {

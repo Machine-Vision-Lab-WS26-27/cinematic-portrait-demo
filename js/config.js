@@ -20,8 +20,10 @@ export const PY = {
 export const LEVELS = [
   { name: "voll", workLongSide: 640, rvmInternalLongSide: 320, segLongSide: 512, depthLongSide: 448, segEvery: 2, depthEvery: 3 },
   { name: "mittel", workLongSide: 480, rvmInternalLongSide: 256, segLongSide: 384, depthLongSide: 336, segEvery: 3, depthEvery: 6 },
-  { name: "leicht", workLongSide: 352, rvmInternalLongSide: 192, segLongSide: 256, depthLongSide: 252, segEvery: 4, depthEvery: 10 },
-  { name: "minimal", workLongSide: 256, rvmInternalLongSide: 160, segLongSide: 192, depthLongSide: 196, segEvery: 6, depthEvery: 15 },
+  // Auf den kleinen Stufen ist die Bildrate niedrig; die Zählung in Bildern bleibt deshalb klein,
+  // damit Tiefe und Segmentierung nicht sekundenlang veralten. Die Last begrenzt PAUSE_FACTOR.
+  { name: "leicht", workLongSide: 352, rvmInternalLongSide: 192, segLongSide: 256, depthLongSide: 252, segEvery: 3, depthEvery: 6 },
+  { name: "minimal", workLongSide: 256, rvmInternalLongSide: 160, segLongSide: 192, depthLongSide: 196, segEvery: 3, depthEvery: 4 },
 ];
 
 export const MIN_FPS = 10;
@@ -32,7 +34,7 @@ export const RVM_BUDGET_MS = 1000 / (MIN_FPS * 1.6);
 // Segmentierung und Tiefe dürfen den Rechner nur zeitweise belegen: Nach einem Lauf von t ms
 // startet der nächste frühestens nach Faktor × t ms Pause. Auf schnellen Geräten greift das nicht,
 // dort gilt wie in Python jedes 2. bzw. 3. Bild.
-export const PAUSE_FACTOR = { seg: 1, depth: 2 };
+export const PAUSE_FACTOR = { seg: 1, depth: 1.5 };
 
 // ImageNet-Normierung wie im Hugging-Face-Processor von Depth Anything.
 export const IMAGENET_MEAN = [0.485, 0.456, 0.406];
