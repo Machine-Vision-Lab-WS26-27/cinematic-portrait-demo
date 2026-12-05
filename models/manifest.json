@@ -1,0 +1,24 @@
+{
+  "files": {
+    "models/depth_anything_small_q4.onnx": {
+      "bytes": 27563143,
+      "sha256": "dfa44107860895b9aa7ac074f55b74427772302a86812f513e8820ffab192bec"
+    },
+    "models/person_seg_portrait.onnx": {
+      "bytes": 15184589,
+      "sha256": "c44538f9c58accfbc8afe38cc286a23577bce2f0c9f68fc843d697dfb922c78f"
+    },
+    "models/rvm_mobilenetv3_fp32.onnx": {
+      "bytes": 14983145,
+      "sha256": "d09a64601b4bfb8e120cc46241eb79272a7e910295e07470288bf11ab042233b"
+    },
+    "vendor/ort/ort-wasm-simd-threaded.asyncify.wasm.gz": {
+      "bytes": 7101248,
+      "sha256": "b3dbd488c153f68cb1d08f658ab1b403684085e35aae5255fbf5e94da1e7acd8"
+    },
+    "vendor/ort/ort-wasm-simd-threaded.wasm.gz": {
+      "bytes": 3792479,
+      "sha256": "67619cf823ca2e72691c87d0cc12ddc4898f0d9dae6a205194724c01c3184803"
+    }
+  }
+}

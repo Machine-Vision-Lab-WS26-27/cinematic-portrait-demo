@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Die Seite darf nur Dateien vom eigenen Server laden und nichts anderswohin senden. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#101318">
+<title>Cinematic Portrait · Live auf dem Handy</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="js/main.js"></script>
+</head>
+<body>
+
+<main id="start" class="start">
+  <div class="start-in">
+    <p class="kicker">Machine Vision Labor · WS 26/27</p>
+    <h1>Cinematic Portrait</h1>
+    <p class="lead">Deine Selfie-Kamera läuft durch unsere echte Pipeline: Tiefenschätzung, unser eigenes Segmentierungsnetz und Video-Matting entscheiden, was scharf bleibt. Der Rest wird unscharf.</p>
+    <button id="startBtn" class="btn primary big" type="button" disabled>Kamera starten</button>
+    <p class="privacy"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10V7a5 5 0 0 1 10 0v3h1a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zm2 0h6V7a3 3 0 0 0-6 0z"/></svg>Alles rechnet auf deinem Handy, kein Bild verlässt das Gerät.</p>
+    <div id="progress" class="progress" hidden>
+      <div class="bar"><div id="progressFill" class="fill"></div></div>
+      <p id="progressText" class="meta">Lade …</p>
+    </div>
+    <p id="downloadInfo" class="meta">Download wird berechnet …</p>
+    <p id="backendInfo" class="meta"></p>
+    <div id="startMsg" class="msg" role="alert" hidden></div>
+    <p class="credits">Modelle: Depth Anything Small (Apache-2.0), Robust Video Matting (GPL-3.0), PersonSegNet (eigenes Training auf COCO und P3M-10k). Laufzeit: onnxruntime-web (MIT).</p>
+  </div>
+  <noscript><p class="msg">Diese Demo braucht JavaScript.</p></noscript>
+</main>
+
+<section id="live" class="live" hidden>
+  <video id="video" playsinline muted autoplay></video>
+  <canvas id="view" aria-label="Kamerabild mit unscharfem Hintergrund"></canvas>
+  <div class="hud">
+    <span id="fps" class="pill" title="Bilder pro Sekunde, jedes mit frischem Matting">– FPS</span>
+    <span id="backendPill" class="pill">–</span>
+    <span id="lightPill" class="pill light" hidden>Leicht-Modus</span>
+  </div>
+  <div id="toast" class="toast" role="status" hidden></div>
+
+  <div id="sheet" class="sheet">
+    <button id="sheetToggle" class="sheet-toggle" type="button" aria-expanded="true" aria-controls="sheetBody">
+      <span>Regler</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>
+    </button>
+    <div id="sheetBody" class="sheet-body">
+      <div class="views" role="group" aria-label="Ansicht">
+        <button class="btn seg-btn" type="button" data-view="result" aria-pressed="true">Ergebnis</button>
+        <button class="btn seg-btn" type="button" data-view="depth" aria-pressed="false">Tiefe</button>
+        <button class="btn seg-btn" type="button" data-view="mask" aria-pressed="false">Maske</button>
+        <button class="btn seg-btn" type="button" data-view="alpha" aria-pressed="false">Alpha</button>
+      </div>
+      <p id="legend" class="legend-row" hidden><span class="far">fern</span><span class="inferno" aria-hidden="true"></span><span class="near">nah</span></p>
+
+      <label class="slider" for="thr">
+        <span>Nah-Schwelle</span><output id="thrOut" for="thr">0,50</output>
+        <input id="thr" type="range" min="0.2" max="0.9" step="0.01" value="0.5">
+        <small><span class="near">kleiner: mehr bleibt scharf</span><span class="far">größer: nur ganz nah</span></small>
+      </label>
+      <label class="slider" for="wRvm">
+        <span>Gewicht w für Matting</span><output id="wRvmOut" for="wRvm">0,60</output>
+        <input id="wRvm" type="range" min="0" max="1" step="0.05" value="0.6">
+        <small><span>0: nur eigenes Netz</span><span>1: nur RVM</span></small>
+      </label>
+      <label class="slider" for="feather">
+        <span>Feathering (Kante)</span><output id="featherOut" for="feather">15 px</output>
+        <input id="feather" type="range" min="0" max="45" step="1" value="15">
+      </label>
+      <label class="slider" for="blur">
+        <span>Stärke der Unschärfe</span><output id="blurOut" for="blur">15</output>
+        <input id="blur" type="range" min="1" max="41" step="2" value="15">
+      </label>
+
+      <div class="row">
+        <button id="switchBtn" class="btn" type="button">Kamera wechseln</button>
+        <button id="lightBtn" class="btn" type="button" aria-pressed="false">Leicht-Modus</button>
+        <button id="copyBtn" class="btn" type="button">Messwerte kopieren</button>
+      </div>
+      <p id="stats" class="stats">–</p>
+      <p id="placement" class="stats"></p>
+    </div>
+  </div>
+</section>
+
+</body>
+</html>
