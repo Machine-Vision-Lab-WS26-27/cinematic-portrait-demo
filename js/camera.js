@@ -42,18 +42,30 @@ export async function openCamera(video, facing) {
   } catch (e) {
     throw new CameraError(kindOf(e), e);
   }
-  video.srcObject = stream;
   try {
-    await video.play();
+    await startVideo(video, stream);
   } catch (e) {
     stopCamera(stream);
     throw new CameraError("other", e);
   }
-  if (!video.videoWidth) {
-    await new Promise((resolve) => video.addEventListener("loadedmetadata", resolve, { once: true }));
-  }
   const settings = stream.getVideoTracks()[0]?.getSettings?.() ?? {};
   return { stream, facing: settings.facingMode || facing };
+}
+
+const timeout = (ms, what) => new Promise((_, reject) => setTimeout(() => reject(new Error(what)), ms));
+
+/** Stream ins <video> und abspielen; nicht endlos warten (Safari kann hier hängen bleiben). */
+async function startVideo(video, stream) {
+  video.srcObject = stream;
+  video.muted = true; // stumm und inline: darf ohne weitere Nachfrage abspielen
+  video.playsInline = true;
+  await Promise.race([video.play(), timeout(5000, "Video startet nicht")]);
+  if (!video.videoWidth) {
+    await Promise.race([
+      new Promise((resolve) => video.addEventListener("loadedmetadata", resolve, { once: true })),
+      timeout(5000, "Kamera liefert kein Bild"),
+    ]);
+  }
 }
 
 /**
@@ -94,8 +106,7 @@ export async function openTestCamera(video) {
   };
   draw();
   const stream = canvas.captureStream(30);
-  video.srcObject = stream;
-  await video.play();
+  await startVideo(video, stream);
   return { stream, facing: "environment" };
 }
 

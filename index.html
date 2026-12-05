@@ -15,6 +15,10 @@
 </head>
 <body>
 
+<!-- Das Kamerabild liegt immer gerendert ganz hinten: Safari spielt Videos in verborgenen Bereichen
+     nicht zuverlässig ab. Startseite bzw. Live-Ansicht liegen darüber. -->
+<video id="video" playsinline muted></video>
+
 <main id="start" class="start">
   <div class="start-in">
     <p class="kicker">Machine Vision Labor · WS 26/27</p>
@@ -35,7 +39,6 @@
 </main>
 
 <section id="live" class="live" hidden>
-  <video id="video" playsinline muted autoplay></video>
   <canvas id="view" aria-label="Kamerabild mit unscharfem Hintergrund"></canvas>
   <div class="hud">
     <span id="fps" class="pill" title="Bilder pro Sekunde, jedes mit frischem Matting">– FPS</span>

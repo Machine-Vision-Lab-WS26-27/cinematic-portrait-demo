@@ -118,7 +118,13 @@ function toast(text, ms = 5000) {
   toastTimer = setTimeout(() => (el.toast.hidden = true), ms);
 }
 
-const cameraText = (e) => CAMERA_TEXT[e?.kind] || CAMERA_TEXT.other;
+/** Meldung zum Kamerafehler; bei unbekannten Fehlern mit technischem Grund, damit Tests ihn melden können. */
+const cameraText = (e) => {
+  const text = CAMERA_TEXT[e?.kind] || CAMERA_TEXT.other;
+  const cause = e?.kind ? e.cause : e;
+  if (!cause || (e?.kind && e.kind !== "other")) return text;
+  return `${text} (${cause.name || "Fehler"}: ${cause.message || cause})`;
+};
 const downloadText = (e) =>
   `Download fehlgeschlagen (${e?.path ?? "?"}: ${e?.reason ?? e?.message ?? e}). ` +
   "Prüfe die Verbindung und tippe auf „Erneut versuchen“. Schon geladene Teile bleiben gespeichert.";
@@ -283,7 +289,7 @@ async function start() {
   el.progressText.textContent = files.fromCache ? "Aus dem Cache geladen. Modelle werden vorbereitet …" : "Modelle werden vorbereitet …";
 
   try {
-    await setupModels(files.bytes);
+    await setupModelsWithFallback(files.bytes);
     app.renderer = new Renderer(el.view);
     el.progressText.textContent = "Leistung dieses Geräts wird gemessen …";
     await warmUp();
@@ -318,44 +324,67 @@ function withTimeout(promise, ms) {
 }
 
 /**
- * RVM rechnet in einem eigenen Worker, Segmentierung und Tiefe in einem zweiten. So hält die langsame
- * Tiefe das Matting nicht auf, und der Haupt-Thread bleibt für Anzeige und Regler frei. Klappt ein
- * Worker nicht (oder hat er nicht das gewünschte Backend), rechnet das Modell im Haupt-Thread bzw.
- * zusammen mit RVM.
+ * Wo rechnen die Modelle? Am liebsten RVM in einem eigenen Worker und Segmentierung + Tiefe in einem
+ * zweiten: Dann hält die langsame Tiefe das Matting nicht auf, und der Haupt-Thread bleibt für Anzeige
+ * und Regler frei. Scheitert das (iPhones begrenzen den Speicher pro Tab streng, jede Rechen-Instanz
+ * mit mehreren Threads braucht viel davon), geht es sparsamer weiter.
  */
-async function setupModels(bytes) {
+const PLANS = [
+  { name: "zwei Worker", workers: 2 },
+  { name: "ein Worker", workers: 1 },
+  { name: "Haupt-Thread, ein Thread", workers: 0 },
+];
+
+async function setupModelsWithFallback(bytes) {
+  let lastError;
+  const first = Math.min(PLANS.length - 1, Math.max(0, Number(QUERY.get("plan")) || 0)); // ?plan=1|2 zum Testen
+  for (const [i, plan] of PLANS.entries()) {
+    if (i < first) continue;
+    try {
+      // Die Modelle wurden beim Fehlversuch an Worker übergeben: frisch aus dem Cache holen
+      if (i > first) bytes = (await fetchFiles(app.manifest, app.paths, () => {})).bytes;
+      await setupModels(bytes, plan);
+      app.plan = plan;
+      return;
+    } catch (e) {
+      lastError = e;
+      console.warn(`Einrichten mit ${plan.name} gescheitert:`, e);
+      for (const w of app.workers ?? []) w.terminate();
+      app.workers = [];
+    }
+  }
+  throw lastError;
+}
+
+async function setupModels(bytes, plan) {
   const ortFiles = ORT_FILES[app.backend];
   const args = { modulePath: ortFiles.module, wasmBinary: bytes[ortFiles.wasm], preferGpu: app.backend === "webgpu" };
-  let mainHost = null;
-  const onMain = async (numThreads) => {
-    if (!mainHost) {
-      mainHost = new ModelHost();
-      await mainHost.init({ ...args, numThreads });
+  app.workers = [];
+  const host = async (numThreads) => {
+    if (plan.workers === 0) {
+      const main = app.mainHost ?? new ModelHost(); // onnxruntime im Haupt-Thread lässt sich nur einmal starten
+      if (!app.mainHost) await main.init({ ...args, numThreads: 1 });
+      app.mainHost = main;
+      return main;
     }
-    return mainHost;
-  };
-  const inWorker = async (numThreads) => {
     const worker = new WorkerHost();
-    try {
-      const backend = await withTimeout(worker.init({ ...args, numThreads }), 30000);
-      if (backend !== app.backend) throw new Error(`Worker hat nur ${backend}`);
-      return worker;
-    } catch (e) {
-      console.warn("Worker nicht möglich:", e);
-      worker.terminate();
-      return null;
-    }
+    app.workers.push(worker);
+    const backend = await withTimeout(worker.init({ ...args, numThreads }), 30000);
+    if (backend !== app.backend) throw new Error(`Worker hat nur ${backend}`);
+    return worker;
   };
-  const rvmHost = (await inWorker(app.threads.rvm)) ?? (await onMain(app.threads.rvm));
-  const auxHost = (await inWorker(app.threads.aux)) ?? rvmHost;
+  if (plan.workers === 1) app.threads = { rvm: app.threads.rvm + app.threads.aux, aux: 0 };
+  if (plan.workers === 0) app.threads = { rvm: 1, aux: 0 };
+  const rvmHost = await host(app.threads.rvm);
+  const auxHost = plan.workers === 2 ? await host(app.threads.aux) : rvmHost;
   app.placement = { rvm: rvmHost, seg: auxHost, depth: auxHost };
   for (const name of ["rvm", "seg", "depth"]) {
     app.backends[name] = await app.placement[name].load(name, bytes[MODEL_FILES[name]]);
   }
-  const where = (name) => BACKEND[app.backends[name]] + (app.placement[name] instanceof WorkerHost ? "" : " (Haupt-Thread)");
+  const threads = app.threads.aux ? `RVM ${app.threads.rvm}, Segmentierung/Tiefe ${app.threads.aux}` : `${app.threads.rvm} für alle`;
   el.placement.textContent =
-    `RVM: ${where("rvm")} · Segmentierung: ${where("seg")} · Tiefe: ${where("depth")} · ` +
-    `Threads: RVM ${app.threads.rvm}, Segmentierung/Tiefe ${app.threads.aux}`;
+    `RVM: ${BACKEND[app.backends.rvm]} · Segmentierung: ${BACKEND[app.backends.seg]} · ` +
+    `Tiefe: ${BACKEND[app.backends.depth]} · ${plan.name} · Threads: ${threads}`;
   el.backendPill.textContent =
     app.backends.rvm === "webgpu" ? "WebGPU" : `Prozessor · ${app.threads.rvm + app.threads.aux} Threads`;
 }
