@@ -87,20 +87,28 @@ h1 { margin: 0; font: 700 clamp(36px, 9vw, 52px)/1.02 var(--head); }
   border: 1px solid #ff8c55; font-size: 15px;
 }
 
+/* Einstellungsknopf unten rechts: öffnet und schließt die Regler */
+.settings-btn {
+  position: absolute; z-index: 3; right: max(16px, env(safe-area-inset-right)); bottom: max(16px, env(safe-area-inset-bottom));
+  width: 56px; height: 56px; border-radius: 50%; display: grid; place-items: center; cursor: pointer;
+  background: rgba(16, 19, 24, 0.78); color: #e8ebf0; border: 1px solid rgba(232, 235, 240, 0.3);
+  touch-action: manipulation;
+}
+.settings-btn svg { width: 28px; height: 28px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+.settings-btn .icon-close, .settings-btn[aria-expanded="true"] .icon-gear { display: none; }
+.settings-btn[aria-expanded="true"] .icon-close { display: block; }
+
 .sheet {
-  position: absolute; left: 0; right: 0; bottom: 0; color: var(--ink); background: var(--panel);
+  position: absolute; z-index: 2; left: 0; right: 0; bottom: 0; color: var(--ink); background: var(--panel);
   border-radius: 16px 16px 0 0; box-shadow: 0 -4px 24px rgba(0, 0, 0, 0.35);
-  padding: 0 max(14px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
-  max-height: 62vh; max-height: 62dvh; display: flex; flex-direction: column;
+  /* unten Platz für den Einstellungsknopf */
+  padding: 14px max(14px, env(safe-area-inset-right)) calc(max(16px, env(safe-area-inset-bottom)) + 64px) max(14px, env(safe-area-inset-left));
+  max-height: 72vh; max-height: 72dvh; display: flex; flex-direction: column;
 }
-.sheet-toggle {
-  display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; width: 100%;
-  border: 0; background: none; color: var(--soft); font: 700 15px var(--font); cursor: pointer;
-}
-.sheet-toggle svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2.5; transition: transform 0.2s; }
-.sheet-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
 .sheet-body { overflow-y: auto; display: grid; gap: 12px; padding-bottom: 6px; overscroll-behavior: contain; }
-.sheet.collapsed .sheet-body { display: none; }
+.bg-choice { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.bg-choice .btn { padding: 0 4px; font-size: 14px; }
+.slider.off { opacity: 0.4; }
 .views { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
 .views .btn { padding: 0 6px; font-size: 15px; }
 .slider { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; font-size: 15px; }
@@ -123,7 +131,7 @@ output { font-weight: 700; font-variant-numeric: tabular-nums; }
 @media (orientation: landscape) and (max-height: 560px) {
   .sheet {
     left: auto; top: 0; width: min(380px, 46vw); max-height: none; border-radius: 16px 0 0 16px;
-    padding-top: max(6px, env(safe-area-inset-top));
+    padding-top: max(10px, env(safe-area-inset-top));
   }
   .toast { left: 30%; width: min(48vw, 420px); }
 }

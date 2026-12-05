@@ -62,12 +62,15 @@ out vec4 o;
 void main() { o = textureLod(u_tex, v_uv, u_lod); }`;
 
 // compositing.composite und die Ansichten der App (h = Tiefe, m = Maske) plus Alpha.
+// u_bgMode 1: statt des unscharfen Hintergrunds ein Bild (füllt wie object-fit: cover, wird nicht
+// gespiegelt, damit Schrift darin lesbar bleibt).
 const FS_OUT = `#version 300 es
 precision highp float;
 in vec2 v_uv;
-uniform sampler2D u_frame, u_bg, u_alpha, u_depth, u_seg;
-uniform int u_view;
+uniform sampler2D u_frame, u_bg, u_alpha, u_depth, u_seg, u_bgImage;
+uniform int u_view, u_bgMode;
 uniform bool u_mirror;
+uniform vec2 u_bgScale;
 out vec4 o;
 
 // INFERNO-Farbskala (matplotlib bzw. cv2.COLORMAP_INFERNO), Polynom-Näherung
@@ -84,11 +87,15 @@ vec3 inferno(float t) {
 
 void main() {
   vec2 uv = vec2(u_mirror ? 1.0 - v_uv.x : v_uv.x, 1.0 - v_uv.y);
+  vec2 screen = vec2(v_uv.x, 1.0 - v_uv.y);
   vec3 frame = textureLod(u_frame, uv, 0.0).rgb;
   float alpha = texture(u_alpha, uv).r;
   vec3 col;
   if (u_view == 0) {
-    col = alpha * frame + (1.0 - alpha) * texture(u_bg, uv).rgb;
+    vec3 back = u_bgMode == 1
+      ? texture(u_bgImage, (screen - 0.5) * u_bgScale + 0.5).rgb
+      : texture(u_bg, uv).rgb;
+    col = alpha * frame + (1.0 - alpha) * back;
   } else if (u_view == 1) {
     col = clamp(inferno(clamp(texture(u_depth, uv).r, 0.0, 1.0)), 0.0, 1.0);
   } else if (u_view == 2) {
@@ -158,8 +165,20 @@ export class Renderer {
     this.uploadMask(this.segTex, new Uint8Array([0]), 1, 1);
     this.uploadMask(this.rvmTex, new Uint8Array([0]), 1, 1);
     this.uploadMask(this.depthTex, new Uint8Array([255]), 1, 1);
+    // Hintergrundbild (statt Unschärfe), mit Mipmaps, weil große Fotos stark verkleinert werden
+    this.bgImageTex = this._tex(true);
+    this.uploadBackground(new ImageData(new Uint8ClampedArray([16, 19, 24, 255]), 1, 1));
     this.width = 0;
     this.height = 0;
+  }
+
+  /** Hintergrundbild setzen (Canvas, ImageBitmap, ImageData, Bild). */
+  uploadBackground(source) {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.bgImageTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    this.bgAspect = source.width / source.height;
   }
 
   _tex(mipmaps = false) {
@@ -260,7 +279,7 @@ export class Renderer {
 
   /**
    * Ein Bild berechnen und anzeigen.
-   * p: { wRvm, threshold, feather (px bei 720p), blurKernel, view, mirror }
+   * p: { wRvm, threshold, feather (px bei 720p), blurKernel, view, mirror, bgMode (0 Unschärfe, 1 Bild) }
    */
   render(p) {
     const gl = this.gl;
@@ -279,10 +298,14 @@ export class Renderer {
     this._blur(this.maskA, this.maskB, this.maskC, featherK, Math.max(this.width, this.height) / PY.refLongSide);
 
     // 3. Hintergrund: verkleinern, Gauß mit kernel_size, beim Compositing bilinear vergrößern
-    this._bind(this.progDown, { u_tex: this.frameTex });
-    gl.uniform1f(this.progDown.u.u_lod, Math.log2(this.bgScale));
-    this._draw(this.bgA);
-    this._blur(this.bgA, this.bgB, this.bgA, p.blurKernel, 1);
+    //    (mit Hintergrundbild nicht nötig)
+    const bgMode = p.bgMode ?? 0;
+    if (bgMode === 0) {
+      this._bind(this.progDown, { u_tex: this.frameTex });
+      gl.uniform1f(this.progDown.u.u_lod, Math.log2(this.bgScale));
+      this._draw(this.bgA);
+      this._blur(this.bgA, this.bgB, this.bgA, p.blurKernel, 1);
+    }
 
     // 4. Compositing bzw. gewählte Ansicht
     this._bind(this.progOut, {
@@ -291,9 +314,15 @@ export class Renderer {
       u_alpha: this.maskC.tex,
       u_depth: this.depthTex,
       u_seg: this.segTex,
+      u_bgImage: this.bgImageTex,
     });
     gl.uniform1i(this.progOut.u.u_view, p.view);
     gl.uniform1i(this.progOut.u.u_mirror, p.mirror ? 1 : 0);
+    gl.uniform1i(this.progOut.u.u_bgMode, bgMode);
+    // Bild füllt die Fläche wie object-fit: cover (Überstand wird mittig abgeschnitten)
+    const canvasAspect = this.width / this.height;
+    const scale = this.bgAspect > canvasAspect ? [canvasAspect / this.bgAspect, 1] : [1, this.bgAspect / canvasAspect];
+    gl.uniform2f(this.progOut.u.u_bgScale, ...scale);
     this._draw(null);
   }
 }

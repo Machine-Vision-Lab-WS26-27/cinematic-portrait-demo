@@ -24,8 +24,8 @@ const el = Object.fromEntries(
   [
     "start", "startBtn", "progress", "progressFill", "progressText", "downloadInfo", "backendInfo",
     "startMsg", "live", "video", "view", "fps", "backendPill", "qualityPill", "toast", "sheet",
-    "sheetToggle", "legend", "thr", "thrOut", "wRvm", "wRvmOut", "feather", "featherOut", "blur",
-    "blurOut", "switchBtn", "copyBtn", "stats", "placement",
+    "settingsBtn", "legend", "thr", "thrOut", "wRvm", "wRvmOut", "feather", "featherOut", "blur",
+    "blurOut", "blurRow", "bgFile", "switchBtn", "copyBtn", "stats", "placement",
   ].map((id) => [id, $(id)]),
 );
 
@@ -51,6 +51,7 @@ const params = {
   feather: PY.feather,
   blurKernel: PY.blurKernel,
   mirror: true,
+  bgMode: 0, // 0 unscharfer Hintergrund (wie die Python-App), 1 Hintergrundbild
 };
 
 const fixedLevel = LEVELS.findIndex((l) => l.name === QUERY.get("quality"));
@@ -860,6 +861,7 @@ function watchContext(canvas) {
   });
   canvas.addEventListener("webglcontextrestored", () => {
     app.renderer = new Renderer(canvas);
+    if (app.bgSource) app.renderer.uploadBackground(app.bgSource);
     app.segReady = false; // Masken waren im verlorenen Kontext
     app.cfg = null;
     app.glLost = false;
@@ -874,6 +876,7 @@ function recreateCanvas() {
   el.view = fresh;
   watchContext(fresh);
   app.renderer = new Renderer(fresh);
+  if (app.bgSource) app.renderer.uploadBackground(app.bgSource);
   app.segReady = false;
   app.cfg = null;
   app.glLost = false;
@@ -885,6 +888,90 @@ window.addEventListener("pagehide", onHidden);
 window.addEventListener("pageshow", (e) => e.persisted && onVisible());
 // Nur im Testmodus: Hintergrund und Fehler beim Wiederöffnen nachstellen
 if (TEST) window.__demo = { hide: onHidden, show: resume, failNextResume: () => (app.failNextResume = true) };
+
+// ---------------------------------------------------------------- Hintergrundbild
+
+/** Eingebaute Hintergründe, direkt gezeichnet (keine Bilddateien, keine Lizenzfragen). */
+function makeBackground(kind) {
+  const c = document.createElement("canvas");
+  c.width = 1280;
+  c.height = 720;
+  const ctx = c.getContext("2d");
+  if (kind === "studio") {
+    const g = ctx.createRadialGradient(640, 300, 40, 640, 360, 820);
+    g.addColorStop(0, "#5b6f86");
+    g.addColorStop(0.45, "#2b3644");
+    g.addColorStop(1, "#0b0e13");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 1280, 720);
+  } else {
+    // Abendrot: Fern-Blau oben, Nah-Orange unten, dazu weiche Lichter
+    const g = ctx.createLinearGradient(0, 0, 0, 720);
+    g.addColorStop(0, "#1d2a4f");
+    g.addColorStop(0.55, "#c4461a");
+    g.addColorStop(1, "#ff8c55");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 1280, 720);
+    let seed = 7;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    for (let i = 0; i < 28; i++) {
+      const x = rnd() * 1280;
+      const y = rnd() * 480;
+      const r = 20 + rnd() * 60;
+      const light = ctx.createRadialGradient(x, y, 0, x, y, r);
+      light.addColorStop(0, "rgba(255, 220, 180, 0.45)");
+      light.addColorStop(1, "rgba(255, 220, 180, 0)");
+      ctx.fillStyle = light;
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  return c;
+}
+
+/** Eigenes Foto: wird nur hier im Browser gelesen und auf höchstens 1280 px verkleinert. */
+async function loadOwnImage(file) {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+  const c = document.createElement("canvas");
+  c.width = Math.max(1, Math.round(bitmap.width * scale));
+  c.height = Math.max(1, Math.round(bitmap.height * scale));
+  c.getContext("2d").drawImage(bitmap, 0, 0, c.width, c.height);
+  bitmap.close?.();
+  return c;
+}
+
+function useBackground(kind, source) {
+  app.bgKind = kind;
+  app.bgSource = source;
+  params.bgMode = source ? 1 : 0;
+  if (source) app.renderer?.uploadBackground(source);
+  for (const b of document.querySelectorAll("[data-bg]")) b.setAttribute("aria-pressed", String(b.dataset.bg === kind));
+  // Die Stärke der Unschärfe wirkt nur auf den unscharfen Hintergrund
+  el.blur.disabled = params.bgMode === 1;
+  el.blurRow.classList.toggle("off", params.bgMode === 1);
+  requestRender();
+}
+
+for (const b of document.querySelectorAll("[data-bg]")) {
+  b.addEventListener("click", () => {
+    const kind = b.dataset.bg;
+    if (kind === "own") el.bgFile.click(); // weiter im change-Ereignis
+    else useBackground(kind, kind === "blur" ? null : makeBackground(kind));
+  });
+}
+el.bgFile.addEventListener("change", async () => {
+  const file = el.bgFile.files?.[0];
+  el.bgFile.value = "";
+  if (!file) return;
+  try {
+    useBackground("own", await loadOwnImage(file));
+  } catch (e) {
+    console.warn(e);
+    toast("Das Bild ließ sich nicht öffnen. Versuch ein JPG oder PNG.", 4000);
+  }
+});
 
 // ---------------------------------------------------------------- Regler
 
@@ -905,6 +992,11 @@ function setView(name) {
   requestRender();
 }
 
+// Startwerte der Regler = Werte der Python-App (config.yaml, gespiegelt in config.js)
+el.thr.value = String(params.threshold);
+el.wRvm.value = String(params.wRvm);
+el.feather.value = String(params.feather);
+el.blur.value = String(params.blurKernel);
 bindSlider(el.thr, el.thrOut, "threshold", (v) => num(v));
 bindSlider(el.wRvm, el.wRvmOut, "wRvm", (v) => num(v));
 bindSlider(el.feather, el.featherOut, "feather", (v) => `${v} px`);
@@ -922,9 +1014,12 @@ for (const b of document.querySelectorAll("[data-quality]")) {
   });
 }
 updateQualityUi();
-el.sheetToggle.addEventListener("click", () => {
-  const open = el.sheet.classList.toggle("collapsed") === false;
-  el.sheetToggle.setAttribute("aria-expanded", String(open));
+// Einstellungsknopf unten rechts: Regler auf- und zuklappen (startet zugeklappt)
+el.settingsBtn.addEventListener("click", () => {
+  const open = el.sheet.hidden;
+  el.sheet.hidden = !open;
+  el.settingsBtn.setAttribute("aria-expanded", String(open));
+  el.settingsBtn.setAttribute("aria-label", open ? "Einstellungen schließen" : "Einstellungen öffnen");
 });
 el.switchBtn.addEventListener("click", switchCamera);
 el.copyBtn.addEventListener("click", copyStats);

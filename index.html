@@ -34,6 +34,7 @@
     <p id="backendInfo" class="meta"></p>
     <div id="startMsg" class="msg" role="alert" hidden></div>
     <p class="credits">Modelle: Depth Anything Small (Apache-2.0), Robust Video Matting (GPL-3.0), PersonSegNet (eigenes Training auf COCO und P3M-10k). Laufzeit: onnxruntime-web (MIT).</p>
+    <p class="credits">Datenschutz: Kamerabild und eigene Hintergrundbilder bleiben auf dem Gerät, die Seite darf technisch nichts an andere Server senden. Keine Cookies, kein Tracking. Ausgeliefert wird die Seite von GitHub Pages; GitHub verarbeitet dabei wie jeder Webserver die IP-Adresse.</p>
   </div>
   <noscript><p class="msg">Diese Demo braucht JavaScript.</p></noscript>
 </main>
@@ -47,10 +48,12 @@
   </div>
   <div id="toast" class="toast" role="status" hidden></div>
 
-  <div id="sheet" class="sheet">
-    <button id="sheetToggle" class="sheet-toggle" type="button" aria-expanded="true" aria-controls="sheetBody">
-      <span>Regler</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg>
-    </button>
+  <button id="settingsBtn" class="settings-btn" type="button" aria-expanded="false" aria-controls="sheet" aria-label="Einstellungen öffnen">
+    <svg class="icon-gear" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 13.5a7.6 7.6 0 0 0 0-3l2-1.6-2-3.4-2.4 1a7.5 7.5 0 0 0-2.6-1.5L14 2.5h-4l-.4 2.5A7.5 7.5 0 0 0 7 6.5l-2.4-1-2 3.4 2 1.6a7.6 7.6 0 0 0 0 3l-2 1.6 2 3.4 2.4-1a7.5 7.5 0 0 0 2.6 1.5l.4 2.5h4l.4-2.5a7.5 7.5 0 0 0 2.6-1.5l2.4 1 2-3.4z"/></svg>
+    <svg class="icon-close" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+  </button>
+
+  <div id="sheet" class="sheet" hidden>
     <div id="sheetBody" class="sheet-body">
       <div class="views" role="group" aria-label="Ansicht">
         <button class="btn seg-btn" type="button" data-view="result" aria-pressed="true">Ergebnis</button>
@@ -60,23 +63,24 @@
       </div>
       <p id="legend" class="legend-row" hidden><span class="far">fern</span><span class="inferno" aria-hidden="true"></span><span class="near">nah</span></p>
 
+      <!-- Startwerte setzt main.js aus config.js (= config.yaml der Python-App) -->
       <label class="slider" for="thr">
-        <span>Nah-Schwelle</span><output id="thrOut" for="thr">0,50</output>
-        <input id="thr" type="range" min="0.2" max="0.9" step="0.01" value="0.5">
+        <span>Nah-Schwelle</span><output id="thrOut" for="thr"></output>
+        <input id="thr" type="range" min="0.2" max="0.9" step="0.01">
         <small><span class="near">kleiner: mehr bleibt scharf</span><span class="far">größer: nur ganz nah</span></small>
       </label>
       <label class="slider" for="wRvm">
-        <span>Gewicht w für Matting</span><output id="wRvmOut" for="wRvm">0,60</output>
-        <input id="wRvm" type="range" min="0" max="1" step="0.05" value="0.6">
+        <span>Gewicht w für Matting</span><output id="wRvmOut" for="wRvm"></output>
+        <input id="wRvm" type="range" min="0" max="1" step="0.05">
         <small><span>0: nur eigenes Netz</span><span>1: nur RVM</span></small>
       </label>
       <label class="slider" for="feather">
-        <span>Feathering (Kante)</span><output id="featherOut" for="feather">15 px</output>
-        <input id="feather" type="range" min="0" max="45" step="1" value="15">
+        <span>Feathering (Kante)</span><output id="featherOut" for="feather"></output>
+        <input id="feather" type="range" min="0" max="45" step="1">
       </label>
-      <label class="slider" for="blur">
-        <span>Stärke der Unschärfe</span><output id="blurOut" for="blur">15</output>
-        <input id="blur" type="range" min="1" max="41" step="2" value="15">
+      <label id="blurRow" class="slider" for="blur">
+        <span>Stärke der Unschärfe</span><output id="blurOut" for="blur"></output>
+        <input id="blur" type="range" min="1" max="41" step="2">
       </label>
 
       <p class="group-label">Qualität <small>(Auto passt sie an das Gerät an)</small></p>
@@ -91,6 +95,14 @@
         <button id="switchBtn" class="btn" type="button">Kamera wechseln</button>
         <button id="copyBtn" class="btn" type="button">Messwerte kopieren</button>
       </div>
+      <p class="group-label">Hintergrund ersetzen <small>(Standard: unscharf wie in der Python-App)</small></p>
+      <div class="bg-choice" role="group" aria-label="Hintergrund">
+        <button class="btn" type="button" data-bg="blur" aria-pressed="true">Unscharf</button>
+        <button class="btn" type="button" data-bg="studio" aria-pressed="false">Studio</button>
+        <button class="btn" type="button" data-bg="abend" aria-pressed="false">Abendrot</button>
+        <button class="btn" type="button" data-bg="own" aria-pressed="false">Eigenes Bild</button>
+      </div>
+      <input id="bgFile" type="file" accept="image/*" hidden>
       <p id="stats" class="stats">–</p>
       <p id="placement" class="stats"></p>
     </div>
