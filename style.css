@@ -108,6 +108,10 @@ output { font-weight: 700; font-variant-numeric: tabular-nums; }
 .far { color: var(--far); }
 .legend-row { margin: 0; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center; font-size: 13px; font-weight: 700; }
 .inferno { height: 10px; border-radius: 5px; background: linear-gradient(90deg, #000004, #320a5e, #781c6d, #bc3754, #f47c16, #fcffa4); }
+.group-label { margin: 0; font-size: 15px; }
+.group-label small { color: var(--soft); font-size: 13px; }
+.quality { display: grid; grid-template-columns: 1.6fr repeat(4, minmax(0, 1fr)); gap: 6px; }
+.quality .btn { padding: 0 4px; font-size: 14px; }
 .row { display: flex; flex-wrap: wrap; gap: 8px; }
 .row .btn { flex: 1 1 auto; font-size: 15px; padding: 0 12px; }
 .stats { margin: 0; color: var(--soft); font-size: 13px; font-variant-numeric: tabular-nums; }

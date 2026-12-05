@@ -40,7 +40,7 @@
   <div class="hud">
     <span id="fps" class="pill" title="Bilder pro Sekunde, jedes mit frischem Matting">– FPS</span>
     <span id="backendPill" class="pill">–</span>
-    <span id="lightPill" class="pill light" hidden>Leicht-Modus</span>
+    <span id="qualityPill" class="pill light" hidden>Qualität</span>
   </div>
   <div id="toast" class="toast" role="status" hidden></div>
 
@@ -76,9 +76,16 @@
         <input id="blur" type="range" min="1" max="41" step="2" value="15">
       </label>
 
+      <p class="group-label">Qualität <small>(Auto passt sie an das Gerät an)</small></p>
+      <div class="quality" role="group" aria-label="Qualität">
+        <button class="btn" type="button" data-quality="auto" aria-pressed="true">Auto</button>
+        <button class="btn" type="button" data-quality="0" aria-pressed="false">Voll</button>
+        <button class="btn" type="button" data-quality="1" aria-pressed="false">Mittel</button>
+        <button class="btn" type="button" data-quality="2" aria-pressed="false">Leicht</button>
+        <button class="btn" type="button" data-quality="3" aria-pressed="false">Minimal</button>
+      </div>
       <div class="row">
         <button id="switchBtn" class="btn" type="button">Kamera wechseln</button>
-        <button id="lightBtn" class="btn" type="button" aria-pressed="false">Leicht-Modus</button>
         <button id="copyBtn" class="btn" type="button">Messwerte kopieren</button>
       </div>
       <p id="stats" class="stats">–</p>

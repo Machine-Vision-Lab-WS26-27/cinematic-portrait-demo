@@ -2,26 +2,30 @@
 // RVM in jedem Bild, Segmentierung jedes 2., Tiefe jedes 3. Bild. Zusätzlich gilt: Rechnet ein
 // Modell noch, bleibt sein letztes Ergebnis stehen. Angezeigt wird immer das Bild, das RVM gerade
 // gerechnet hat, damit Kante und Bild zusammenpassen.
+//
+// Anpassung an das Gerät: Beim Start misst die Seite, wie schnell RVM hier rechnet, und wählt danach
+// eine Qualitätsstufe (config.js, LEVELS). Fällt die Bildrate im Betrieb unter MIN_FPS, geht sie eine
+// Stufe herunter. Segmentierung und Tiefe bekommen nur einen Teil der Rechenzeit (PAUSE_FACTOR).
 
-import { MIN_FPS, MODEL_FILES, MODES, ORT_FILES, PY, fitSize } from "./config.js";
+import { LEVELS, MIN_FPS, MODEL_FILES, ORT_FILES, PAUSE_FACTOR, PY, RVM_BUDGET_MS, fitSize } from "./config.js";
 import { cachedBytes, fetchFiles, loadManifest } from "./loader.js";
 import { ModelHost, hasWebGPU } from "./models.js";
 import { WorkerHost } from "./worker-host.js";
 import { FrameClock, openCamera, openTestCamera, stopCamera } from "./camera.js";
 import { Renderer, VIEWS } from "./renderer.js";
 
-// ?test: Testbild statt Kamera, ?backend=wasm: WebGPU absichtlich nicht nutzen
+// Für Tests in der Adresse: ?test (Testbild statt Kamera), ?backend=wasm bzw. ?backend=webgpu,
+// ?singlethread (ein Prozessorkern), ?quality=voll|mittel|leicht|minimal (feste Stufe)
 const QUERY = new URLSearchParams(location.search);
 const TEST = QUERY.has("test");
-const FORCE_WASM = QUERY.get("backend") === "wasm";
 
 const $ = (id) => document.getElementById(id);
 const el = Object.fromEntries(
   [
     "start", "startBtn", "progress", "progressFill", "progressText", "downloadInfo", "backendInfo",
-    "startMsg", "live", "video", "view", "fps", "backendPill", "lightPill", "toast", "sheet",
+    "startMsg", "live", "video", "view", "fps", "backendPill", "qualityPill", "toast", "sheet",
     "sheetToggle", "legend", "thr", "thrOut", "wRvm", "wRvmOut", "feather", "featherOut", "blur",
-    "blurOut", "switchBtn", "lightBtn", "copyBtn", "stats", "placement",
+    "blurOut", "switchBtn", "copyBtn", "stats", "placement",
   ].map((id) => [id, $(id)]),
 );
 
@@ -49,29 +53,36 @@ const params = {
   mirror: true,
 };
 
+const fixedLevel = LEVELS.findIndex((l) => l.name === QUERY.get("quality"));
+
 const app = {
   gpu: false,
+  gpuName: "",
+  backend: "wasm",
   manifest: null,
   paths: [],
   downloads: null,
   stream: null,
   facing: "user",
   renderer: null,
-  hosts: [],
   placement: null,
   backends: {},
+  threads: { rvm: 1, aux: 1 },
   cfg: null,
-  light: false,
-  autoLight: true,
-  lightChangedAt: 0,
+  level: Math.max(0, fixedLevel),
+  autoQuality: fixedLevel < 0,
+  levelChangedAt: 0,
   switching: false,
   haveFrame: false,
+  segReady: false,
   busy: { seg: false, depth: false },
+  nextAllowed: { seg: 0, depth: 0 },
   stats: { rvm: { n: 0, ms: 0 }, seg: { n: 0, ms: 0 }, depth: { n: 0, ms: 0 } },
   rates: { rvm: 0, seg: 0, depth: 0 },
   fpsHistory: [],
   lastStats: 0,
   errors: { rvm: 0, seg: 0, depth: 0 },
+  warmup: null,
 };
 
 // Zwischenablagen für die Modelleingaben: Kamerabild in Arbeitsauflösung, daraus verkleinert
@@ -107,7 +118,7 @@ const downloadText = (e) =>
  * Mehrere Prozessorkerne für WebAssembly. Das geht nur mit Cross-Origin-Isolation, die Header dafür
  * setzt coi-sw.js. Beim allerersten Aufruf ist der Service Worker noch nicht aktiv, dann lädt die
  * Seite einmal neu. Klappt es nicht (z. B. ohne Service Worker im privaten Modus), läuft die Demo
- * mit einem Kern weiter. ?singlethread schaltet das zum Vergleichen ab.
+ * mit einem Kern weiter.
  */
 async function ensureIsolation() {
   if (self.crossOriginIsolated || !("serviceWorker" in navigator) || QUERY.has("singlethread")) return;
@@ -124,12 +135,40 @@ async function ensureIsolation() {
   await new Promise(() => {}); // bis zum Neuladen nichts weiter tun
 }
 
-/** Prozessor-Threads für onnxruntime im Haupt-Thread und im Worker. */
+const multiThread = () => self.crossOriginIsolated && !QUERY.has("singlethread");
+
+/**
+ * Prozessor-Threads: für RVM (bestimmt die Bildrate) und für Segmentierung + Tiefe (je eigener
+ * Worker). Bei 8 Kernen 4 + 2, damit die beiden RVM nicht zu viel Rechenzeit wegnehmen.
+ */
 function threadCounts() {
-  if (!self.crossOriginIsolated || QUERY.has("singlethread")) return { main: 1, worker: 1 };
+  if (!multiThread()) return { rvm: 1, aux: 1 };
   const cores = navigator.hardwareConcurrency || 2;
-  const main = Math.max(1, Math.min(4, Math.floor(cores / 2)));
-  return { main, worker: Math.max(1, Math.min(4, cores - main - 1)) };
+  const rvm = Math.max(1, Math.min(4, Math.floor(cores / 2)));
+  return { rvm, aux: Math.max(1, Math.min(3, Math.floor(cores / 4))) };
+}
+
+/**
+ * Prozessor zuerst: Auf der Intel-Grafik des Entwicklungsrechners und auf einer Mali-Grafik
+ * (Nothing Phone 2a) war WebAssembly mit mehreren Kernen schneller als WebGPU und musste keine
+ * Shader übersetzen (dort bis zu 45 s). WebGPU nur, wenn es nur einen Prozessorkern gäbe.
+ */
+function chooseBackend() {
+  const wanted = QUERY.get("backend");
+  if (wanted === "wasm") return "wasm";
+  if (wanted === "webgpu" && app.gpu) return "webgpu";
+  return multiThread() || !app.gpu ? "wasm" : "webgpu";
+}
+
+async function describeGpu() {
+  try {
+    const adapter = await navigator.gpu.requestAdapter();
+    const info = adapter.info ?? {};
+    const name = [info.vendor, info.architecture, info.description].filter(Boolean).join(" ");
+    return (name || "unbekannt") + (adapter.features.has("shader-f16") ? ", shader-f16" : "");
+  } catch {
+    return "";
+  }
 }
 
 async function prepare() {
@@ -141,14 +180,19 @@ async function prepare() {
     showMsg("Dieser Browser kann kein WebGL2. Bitte Safari oder Chrome in einer aktuellen Version nehmen.");
     return;
   }
-  app.gpu = !FORCE_WASM && (await hasWebGPU());
+  app.gpu = await hasWebGPU();
   app.gpuName = app.gpu ? await describeGpu() : "";
-  el.backendInfo.textContent = app.gpu
-    ? "Rechnet mit WebGPU auf dem Grafikchip."
-    : "WebGPU fehlt in diesem Browser. Die Demo läuft trotzdem, mit WebAssembly, aber langsamer.";
-  el.backendInfo.classList.toggle("warn", !app.gpu);
+  app.backend = chooseBackend();
+  app.threads = threadCounts();
+  const cores = app.threads.rvm + app.threads.aux;
+  el.backendInfo.textContent =
+    app.backend === "webgpu"
+      ? "Rechnet auf dem Grafikchip (WebGPU) und passt die Qualität an dein Gerät an."
+      : cores > 2
+        ? `Rechnet auf dem Prozessor mit ${cores} Threads und passt die Qualität an dein Gerät an.`
+        : "Rechnet auf dem Prozessor mit einem Kern, das ist langsamer. Die Qualität passt sich an.";
 
-  const ortFiles = ORT_FILES[app.gpu ? "webgpu" : "wasm"];
+  const ortFiles = ORT_FILES[app.backend];
   app.paths = [MODEL_FILES.rvm, MODEL_FILES.seg, MODEL_FILES.depth, ortFiles.wasm];
   try {
     app.manifest = await loadManifest();
@@ -215,7 +259,7 @@ async function start() {
   try {
     await setupModels(files.bytes);
     app.renderer = new Renderer(el.view);
-    el.progressText.textContent = "Grafikchip wird eingerichtet, das dauert ein paar Sekunden …";
+    el.progressText.textContent = "Leistung dieses Geräts wird gemessen …";
     await warmUp();
   } catch (e) {
     console.error(e);
@@ -227,7 +271,6 @@ async function start() {
   el.live.hidden = false;
   app.lastStats = performance.now();
   setInterval(updateStats, 1000);
-  if (app.warmup.light) toast(`Dieses Gerät schafft keine ${MIN_FPS} FPS in voller Größe: Leicht-Modus ist an.`);
   loop();
 }
 
@@ -236,94 +279,101 @@ function withTimeout(promise, ms) {
 }
 
 /**
- * Wo rechnet welches Modell? RVM immer im Haupt-Thread (sein Ergebnis bestimmt das angezeigte Bild).
- * Segmentierung und Tiefe in einem Worker, wenn er dasselbe Backend bekommt wie der Haupt-Thread:
- * Dann blockiert die langsame Tiefe das Matting nicht. Ohne WebGPU rechnet so außerdem ein zweiter
- * Prozessorkern mit.
+ * RVM rechnet in einem eigenen Worker, Segmentierung und Tiefe in einem zweiten. So hält die langsame
+ * Tiefe das Matting nicht auf, und der Haupt-Thread bleibt für Anzeige und Regler frei. Klappt ein
+ * Worker nicht (oder hat er nicht das gewünschte Backend), rechnet das Modell im Haupt-Thread bzw.
+ * zusammen mit RVM.
  */
 async function setupModels(bytes) {
-  const ortFiles = ORT_FILES[app.gpu ? "webgpu" : "wasm"];
-  const wasmBinary = bytes[ortFiles.wasm];
-  const args = { modulePath: ortFiles.module, wasmBinary, preferGpu: app.gpu };
-  app.threads = threadCounts();
-  const main = new ModelHost();
-  const mainBackend = await main.init({ ...args, numThreads: app.threads.main });
-
-  let worker = null;
-  try {
-    worker = new WorkerHost();
-    const workerBackend = await withTimeout(worker.init({ ...args, numThreads: app.threads.worker }), 30000);
-    if (workerBackend !== mainBackend) throw new Error(`Worker hat nur ${workerBackend}`);
-  } catch (e) {
-    console.warn("Alle Modelle im Haupt-Thread:", e);
-    worker?.terminate();
-    worker = null;
-  }
-  app.placement = { rvm: main, seg: worker ?? main, depth: worker ?? main };
-  app.hosts = worker ? [main, worker] : [main];
+  const ortFiles = ORT_FILES[app.backend];
+  const args = { modulePath: ortFiles.module, wasmBinary: bytes[ortFiles.wasm], preferGpu: app.backend === "webgpu" };
+  let mainHost = null;
+  const onMain = async (numThreads) => {
+    if (!mainHost) {
+      mainHost = new ModelHost();
+      await mainHost.init({ ...args, numThreads });
+    }
+    return mainHost;
+  };
+  const inWorker = async (numThreads) => {
+    const worker = new WorkerHost();
+    try {
+      const backend = await withTimeout(worker.init({ ...args, numThreads }), 30000);
+      if (backend !== app.backend) throw new Error(`Worker hat nur ${backend}`);
+      return worker;
+    } catch (e) {
+      console.warn("Worker nicht möglich:", e);
+      worker.terminate();
+      return null;
+    }
+  };
+  const rvmHost = (await inWorker(app.threads.rvm)) ?? (await onMain(app.threads.rvm));
+  const auxHost = (await inWorker(app.threads.aux)) ?? rvmHost;
+  app.placement = { rvm: rvmHost, seg: auxHost, depth: auxHost };
   for (const name of ["rvm", "seg", "depth"]) {
     app.backends[name] = await app.placement[name].load(name, bytes[MODEL_FILES[name]]);
   }
-  const where = (name) => BACKEND[app.backends[name]] + (app.placement[name] === worker ? " im Worker" : "");
+  const where = (name) => BACKEND[app.backends[name]] + (app.placement[name] instanceof WorkerHost ? "" : " (Haupt-Thread)");
   el.placement.textContent =
     `RVM: ${where("rvm")} · Segmentierung: ${where("seg")} · Tiefe: ${where("depth")} · ` +
-    `Prozessor-Threads: ${app.threads.main}${worker ? ` + ${app.threads.worker} im Worker` : ""}`;
-  const allGpu = Object.values(app.backends).every((b) => b === "webgpu");
-  el.backendPill.textContent = allGpu ? "WebGPU" : app.backends.rvm === "webgpu" ? "WebGPU + WASM" : "WebAssembly";
-  if (!app.gpu) toast("WebGPU fehlt: Die Demo läuft, aber langsamer.", 6000);
+    `Threads: RVM ${app.threads.rvm}, Segmentierung/Tiefe ${app.threads.aux}`;
+  el.backendPill.textContent =
+    app.backends.rvm === "webgpu" ? "WebGPU" : `Prozessor · ${app.threads.rvm + app.threads.aux} Threads`;
 }
 
 /**
- * Jedes Modell vor dem Live-Bild mit den echten Größen rechnen lassen. WebGPU übersetzt beim ersten
- * Lauf je Eingabegröße seine Shader, das dauert auf Handys Sekunden. Ohne Aufwärmen fiele das in die
- * ersten Live-Sekunden: Die Bildrate wirkte viel zu niedrig, der Leicht-Modus schaltete ein, und mit
- * seinen neuen Größen würde alles ein zweites Mal übersetzt.
- * Danach steht der Modus fest: Schafft das Gerät geschätzt keine MIN_FPS, startet gleich der
- * Leicht-Modus, der ebenfalls aufgewärmt wird.
+ * Schnelle Leistungsmessung vor dem Live-Bild: RVM (bestimmt die Bildrate) rechnet je dreimal auf den
+ * Stufen "minimal" und "leicht" (1. Lauf mit Startzustand [1,1,1,1], 2. mit echtem Zustand, der 3.
+ * wird gemessen). Durch beide Zeiten geht eine Gerade über der Pixelzahl (fester Anteil + Anteil je
+ * Pixel), damit wird für jede Stufe geschätzt, ob RVM_BUDGET_MS reicht; die größte passende gilt.
+ * Mit WebGPU übersetzen diese Läufe zugleich die Shader. Segmentierung und Tiefe wärmen sich im
+ * Betrieb selbst auf, bis dahin zählt nur RVM als Person, und alles gilt als nah.
  */
 async function warmUp() {
   const t0 = performance.now();
   const vw = el.video.videoWidth;
   const vh = el.video.videoHeight;
-  const p = app.placement;
-  const blank = (w, h) => new Uint8ClampedArray(w * h * 4);
-  // Zeit des letzten von n Läufen; die ersten übersetzen die Shader
-  const timed = async (name, input, n) => {
+  const rvm = app.placement.rvm;
+  const runRvm = async (cfg, n) => {
     let ms = 0;
-    for (let i = 0; i < n; i++) ms = (await p[name].run(name, input())).ms;
+    for (let i = 0; i < n; i++) {
+      const input = { rgba: new Uint8ClampedArray(cfg.w * cfg.h * 4), w: cfg.w, h: cfg.h, ratio: cfg.ratio };
+      ms = (await rvm.run("rvm", input)).ms;
+    }
+    await rvm.reset("rvm");
     return ms;
   };
-  const runAll = async (cfg) => {
-    // RVM: 1. Lauf mit Startzustand [1,1,1,1], 2. mit echtem Zustand (andere Formen), 3. gemessen
-    const [rvm, seg, depth] = await Promise.all([
-      timed("rvm", () => ({ rgba: blank(cfg.w, cfg.h), w: cfg.w, h: cfg.h, ratio: cfg.ratio }), 3),
-      timed("seg", () => ({ rgba: blank(...cfg.seg), w: cfg.seg[0], h: cfg.seg[1] }), 2),
-      timed("depth", () => ({ rgba: blank(...cfg.depth), w: cfg.depth[0], h: cfg.depth[1] }), 2),
-    ]);
-    await p.rvm.reset("rvm");
-    // Mit Worker begrenzt nur RVM die Bildrate, sonst rechnen alle drei nacheinander
-    const shared = p.seg === p.rvm;
-    const frameMs = shared ? rvm + seg / cfg.segEvery + depth / cfg.depthEvery : rvm;
-    return { rvm, seg, depth, fps: 1000 / frameMs };
+  const px = (c) => c.w * c.h;
+  const small = sizesFor(vw, vh, LEVELS.length - 1);
+  const probeLevel = 2;
+  const probe = sizesFor(vw, vh, probeLevel);
+  // Unter realer Last messen: Segmentierung und Tiefe rechnen im zweiten Worker ununterbrochen
+  // nebenher (im Betrieb nur zeitweise, die Schätzung fällt also eher vorsichtig aus).
+  const aux = app.placement.seg;
+  let probing = aux !== rvm;
+  const keepBusy = async (name, [w, h]) => {
+    while (probing) await aux.run(name, { rgba: new Uint8ClampedArray(w * h * 4), w, h }).catch(() => {});
   };
-  let result = await runAll(sizesFor(vw, vh, false));
-  if (result.fps < MIN_FPS) {
-    setLight(true);
-    el.progressText.textContent = "Dieses Gerät ist langsamer: Leicht-Modus wird vorbereitet …";
-    result = await runAll(sizesFor(vw, vh, true));
+  const background = probing ? [keepBusy("seg", probe.seg), keepBusy("depth", probe.depth)] : [];
+  const smallMs = await runRvm(small, 3);
+  const probeMs = await runRvm(probe, 3);
+  probing = false;
+  void background;
+  let perPixel = (probeMs - smallMs) / (px(probe) - px(small));
+  let fixed = probeMs - perPixel * px(probe);
+  if (!(perPixel > 0) || fixed < 0) {
+    perPixel = probeMs / px(probe); // Messung zu unruhig: einfach proportional zur Pixelzahl
+    fixed = 0;
   }
-  app.warmup = { ...result, seconds: (performance.now() - t0) / 1000, light: app.light };
-}
-
-async function describeGpu() {
-  try {
-    const adapter = await navigator.gpu.requestAdapter();
-    const info = adapter.info ?? {};
-    const name = [info.vendor, info.architecture, info.description].filter(Boolean).join(" ");
-    return (name || "unbekannt") + (adapter.features.has("shader-f16") ? ", shader-f16" : "");
-  } catch {
-    return "";
+  const estimate = (l) => fixed + perPixel * px(sizesFor(vw, vh, l));
+  let level = app.level;
+  if (app.autoQuality) {
+    level = LEVELS.findIndex((_, l) => estimate(l) <= RVM_BUDGET_MS);
+    if (level < 0) level = LEVELS.length - 1;
   }
+  setLevel(level);
+  const rvmMs = level === probeLevel ? probeMs : await runRvm(sizesFor(vw, vh, level), 2);
+  app.warmup = { seconds: (performance.now() - t0) / 1000, smallMs, probeMs, estimate: estimate(level), rvmMs, level };
 }
 
 function setCamera({ stream, facing }) {
@@ -334,40 +384,60 @@ function setCamera({ stream, facing }) {
   app.cfg = null;
 }
 
-// ---------------------------------------------------------------- Hauptschleife
+// ---------------------------------------------------------------- Qualitätsstufen
 
-/** Rechengrößen für ein Kamerabild vw × vh im normalen oder leichten Modus. */
-function sizesFor(vw, vh, light) {
-  const mode = MODES[light ? "light" : "normal"];
-  const [w, h] = fitSize(vw, vh, mode.workLongSide, 2);
+/** Rechengrößen für ein Kamerabild vw × vh auf Stufe `level`. */
+function sizesFor(vw, vh, level) {
+  const L = LEVELS[level];
+  const [w, h] = fitSize(vw, vh, L.workLongSide, 2);
   return {
-    key: `${vw}x${vh}:${light}`,
+    key: `${vw}x${vh}:${level}`,
     w,
     h,
-    seg: fitSize(vw, vh, mode.segLongSide, 32),
-    depth: fitSize(vw, vh, mode.depthLongSide, 14),
-    ratio: Math.min(1, mode.rvmInternalLongSide / Math.max(w, h)),
-    segEvery: mode.segEvery,
-    depthEvery: mode.depthEvery,
+    seg: fitSize(vw, vh, L.segLongSide, 32),
+    depth: fitSize(vw, vh, L.depthLongSide, 14),
+    ratio: Math.min(1, L.rvmInternalLongSide / Math.max(w, h)),
+    segEvery: L.segEvery,
+    depthEvery: L.depthEvery,
   };
 }
+
+function setLevel(level) {
+  app.level = level;
+  app.levelChangedAt = performance.now();
+  app.fpsHistory = [];
+  updateQualityUi();
+}
+
+function updateQualityUi() {
+  const name = LEVELS[app.level].name;
+  for (const b of document.querySelectorAll("[data-quality]")) {
+    const q = b.dataset.quality;
+    const on = q === "auto" ? app.autoQuality : !app.autoQuality && Number(q) === app.level;
+    b.setAttribute("aria-pressed", String(on));
+    if (q === "auto") b.textContent = app.autoQuality ? `Auto: ${name}` : "Auto";
+  }
+  el.qualityPill.textContent = `Qualität: ${name}`;
+  el.qualityPill.hidden = app.level === 0;
+}
+
+// ---------------------------------------------------------------- Hauptschleife
 
 /** Rechengrößen für das aktuelle Kamerabild; bei neuer Größe RVM-Zustand zurücksetzen. */
 function configure() {
   const vw = el.video.videoWidth;
   const vh = el.video.videoHeight;
   if (!vw || !vh) return null;
-  if (app.cfg?.key === `${vw}x${vh}:${app.light}`) return app.cfg;
-  const cfg = sizesFor(vw, vh, app.light);
-  const { w, h } = cfg;
+  if (app.cfg?.key === `${vw}x${vh}:${app.level}`) return app.cfg;
+  const cfg = sizesFor(vw, vh, app.level);
   const set = (c, cw, ch) => {
     c.canvas.width = cw;
     c.canvas.height = ch;
   };
-  set(canvases.frame, w, h);
+  set(canvases.frame, cfg.w, cfg.h);
   set(canvases.seg, ...cfg.seg);
   set(canvases.depth, ...cfg.depth);
-  app.renderer.resize(w, h);
+  app.renderer.resize(cfg.w, cfg.h);
   app.placement.rvm.reset("rvm"); // neue Eingabegröße: der alte Zustand passt nicht mehr
   app.cfg = cfg;
   return cfg;
@@ -387,9 +457,12 @@ function modelError(name, e) {
   if (app.errors[name]++ === 0) toast(`${LABEL[name]}: Fehler beim Rechnen (${e?.message ?? e}). Das letzte Ergebnis bleibt stehen.`);
 }
 
-/** Segmentierung bzw. Tiefe anstoßen, ohne darauf zu warten. Läuft sie noch, wird nichts angestoßen. */
+/**
+ * Segmentierung bzw. Tiefe anstoßen, ohne darauf zu warten. Läuft das Modell noch oder ist seine
+ * Pause (PAUSE_FACTOR × letzte Rechenzeit) nicht vorbei, wird nichts angestoßen.
+ */
 function schedule(name, [w, h]) {
-  if (app.busy[name]) return;
+  if (app.busy[name] || performance.now() < app.nextAllowed[name]) return;
   app.busy[name] = true;
   const { ctx } = canvases[name];
   ctx.drawImage(canvases.frame.canvas, 0, 0, w, h);
@@ -398,9 +471,14 @@ function schedule(name, [w, h]) {
     .run(name, { rgba: img.data, w, h })
     .then((r) => {
       app.renderer.uploadMask(app.renderer[TEX[name]], r.data, r.w, r.h);
+      if (name === "seg") app.segReady = true;
       note(name, r.ms);
+      app.nextAllowed[name] = performance.now() + PAUSE_FACTOR[name] * r.ms;
       requestRender();
-    }, (e) => modelError(name, e))
+    }, (e) => {
+      modelError(name, e);
+      app.nextAllowed[name] = performance.now() + 1000;
+    })
     .finally(() => (app.busy[name] = false));
 }
 
@@ -434,13 +512,16 @@ async function loop() {
     const cfg = configure();
     if (!cfg) continue;
 
+    const t0 = performance.now();
     const { ctx } = canvases.frame;
     ctx.drawImage(el.video, 0, 0, cfg.w, cfg.h);
     const frame = ctx.getImageData(0, 0, cfg.w, cfg.h);
     const i = frameIndex++;
 
-    const rvm = app.placement.rvm.run("rvm", { rgba: frame.data, w: cfg.w, h: cfg.h, ratio: cfg.ratio });
-    if (i % cfg.segEvery === 0 || !app.stats.seg.n) schedule("seg", cfg.seg);
+    // Kopie, weil das Bild an den Worker übergeben wird und hier noch angezeigt werden soll
+    const input = { rgba: new Uint8ClampedArray(frame.data), w: cfg.w, h: cfg.h, ratio: cfg.ratio };
+    const rvm = app.placement.rvm.run("rvm", input);
+    if (i % cfg.segEvery === 0 || !app.segReady) schedule("seg", cfg.seg);
     if (i % cfg.depthEvery === 0) schedule("depth", cfg.depth);
     try {
       const r = await rvm;
@@ -448,9 +529,12 @@ async function loop() {
       app.renderer.uploadMask(app.renderer.rvmTex, r.data, r.w, r.h);
       if (!app.haveFrame) {
         app.haveFrame = true;
-        app.lightChangedAt = performance.now();
+        app.levelChangedAt = performance.now();
       }
       note("rvm", r.ms);
+      // Rechenzeit eines Bilds (Kamerabild holen bis RVM fertig), ohne Warten auf die Kamera
+      const frameMs = performance.now() - t0;
+      app.frameMs = app.frameMs ? 0.85 * app.frameMs + 0.15 * frameMs : frameMs;
       requestRender();
     } catch (e) {
       modelError("rvm", e);
@@ -465,11 +549,12 @@ function requestRender() {
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
-    app.renderer.render(params);
+    // Bis die erste Segmentierung da ist, zählt nur RVM als Person
+    app.renderer.render(app.segReady ? params : { ...params, wRvm: 1 });
   });
 }
 
-// ---------------------------------------------------------------- Messwerte, Leicht-Modus
+// ---------------------------------------------------------------- Messwerte, Anpassung
 
 function updateStats() {
   const now = performance.now();
@@ -491,40 +576,34 @@ function updateStats() {
     `Rechenzeit: RVM ${ms("rvm")} · Segmentierung ${ms("seg")} (${rate("seg")}) · Tiefe ${ms("depth")} (${rate("depth")})` +
     (app.cfg ? ` · Arbeitsauflösung ${app.cfg.w} × ${app.cfg.h}` : "");
 
-  // Unter MIN_FPS selbst nachregeln: Leicht-Modus (kleinere Auflösung, Tiefe seltener). Erst nach
-  // 8 s im selben Modus und gemittelt über 5 s, damit kurze Einbrüche (Drehen, Kamera wechseln,
-  // neue Shader für eine neue Größe) nicht schon umschalten.
+  // Unter MIN_FPS eine Stufe herunter. Erst nach 8 s auf derselben Stufe und gemittelt über 5 s,
+  // damit kurze Einbrüche (Drehen, Kamera wechseln, erste Läufe von Segmentierung und Tiefe) nicht
+  // schon umschalten. Und nur, wenn die Rechnung selbst zu langsam ist: Liefert die Kamera wenige
+  // Bilder (z. B. bei wenig Licht), hilft eine kleinere Stufe nicht.
   const recent = app.fpsHistory.slice(-5);
   const avg = recent.reduce((a, b) => a + b, 0) / recent.length;
-  if (app.autoLight && !app.light && recent.length === 5 && now - app.lightChangedAt > 8000 && avg < MIN_FPS) {
-    setLight(true);
-    toast(`Unter ${MIN_FPS} FPS: Leicht-Modus ist an (kleinere Auflösung, Tiefe seltener).`);
+  const lower = app.level < LEVELS.length - 1;
+  const computeBound = app.frameMs > 800 / MIN_FPS;
+  if (app.autoQuality && lower && computeBound && recent.length === 5 && now - app.levelChangedAt > 8000 && avg < MIN_FPS) {
+    setLevel(app.level + 1);
   }
-}
-
-function setLight(on) {
-  app.light = on;
-  app.lightChangedAt = performance.now();
-  app.fpsHistory = [];
-  el.lightBtn.setAttribute("aria-pressed", String(on));
-  el.lightPill.hidden = !on;
 }
 
 async function copyStats() {
   const avg = app.fpsHistory.length ? app.fpsHistory.reduce((a, b) => a + b, 0) / app.fpsHistory.length : 0;
+  const w = app.warmup;
   const text = [
     "Cinematic Portrait Web-Demo: Messwerte",
     `Datum: ${new Date().toLocaleString("de-DE")}`,
     `Gerät/Browser: ${navigator.userAgent}`,
     `Grafikchip: ${app.gpuName || "kein WebGPU"}`,
-    `Backend: ${el.placement.textContent}`,
-    app.warmup
-      ? `Aufwärmen: ${num(app.warmup.seconds, 1)} s, danach RVM ${Math.round(app.warmup.rvm)} ms, ` +
-        `Segmentierung ${Math.round(app.warmup.seg)} ms, Tiefe ${Math.round(app.warmup.depth)} ms, ` +
-        `geschätzt ${num(app.warmup.fps, 1)} FPS${app.warmup.light ? ", Start im Leicht-Modus" : ""}`
-      : "Aufwärmen: –",
-    `Modus: ${app.light ? "Leicht" : "Normal"}, Arbeitsauflösung ${app.cfg?.w} × ${app.cfg?.h}`,
-    `FPS (Mittel der letzten ${app.fpsHistory.length} s): ${num(avg, 1)}`,
+    `Rechenweg: ${el.placement.textContent}`,
+    w
+      ? `Start: Messung ${num(w.seconds, 1)} s, RVM minimal ${Math.round(w.smallMs)} ms, leicht ${Math.round(w.probeMs)} ms, ` +
+        `gewählt „${LEVELS[w.level].name}“ (geschätzt ${Math.round(w.estimate)} ms, gemessen ${Math.round(w.rvmMs)} ms)`
+      : "Start: –",
+    `Qualität: ${LEVELS[app.level].name} (${app.autoQuality ? "automatisch" : "von Hand"}), Arbeitsauflösung ${app.cfg?.w} × ${app.cfg?.h}`,
+    `FPS (Mittel der letzten ${app.fpsHistory.length} s): ${num(avg, 1)}, Rechenzeit pro Bild ${Math.round(app.frameMs ?? 0)} ms`,
     `Rechenzeit: RVM ${Math.round(app.stats.rvm.ms)} ms, Segmentierung ${Math.round(app.stats.seg.ms)} ms, Tiefe ${Math.round(app.stats.depth.ms)} ms`,
   ].join("\n");
   try {
@@ -593,19 +672,25 @@ bindSlider(el.wRvm, el.wRvmOut, "wRvm", (v) => num(v));
 bindSlider(el.feather, el.featherOut, "feather", (v) => `${v} px`);
 bindSlider(el.blur, el.blurOut, "blurKernel", (v) => String(v));
 for (const b of document.querySelectorAll("[data-view]")) b.addEventListener("click", () => setView(b.dataset.view));
+for (const b of document.querySelectorAll("[data-quality]")) {
+  b.addEventListener("click", () => {
+    if (b.dataset.quality === "auto") {
+      app.autoQuality = true;
+      updateQualityUi();
+    } else {
+      app.autoQuality = false; // von Hand gewählt: nicht mehr automatisch umschalten
+      setLevel(Number(b.dataset.quality));
+    }
+  });
+}
+updateQualityUi();
 el.sheetToggle.addEventListener("click", () => {
   const open = el.sheet.classList.toggle("collapsed") === false;
   el.sheetToggle.setAttribute("aria-expanded", String(open));
 });
-el.lightBtn.addEventListener("click", () => {
-  const on = !app.light;
-  if (!on) app.autoLight = false; // bewusst ausgeschaltet: nicht wieder automatisch einschalten
-  setLight(on);
-});
 el.switchBtn.addEventListener("click", switchCamera);
 el.copyBtn.addEventListener("click", copyStats);
 el.startBtn.addEventListener("click", start);
-await ensureIsolation();
 // Wie in der Python-App: h = Tiefe, m = Maske
 document.addEventListener("keydown", (e) => {
   if (el.live.hidden || e.target instanceof HTMLInputElement) return;
@@ -614,4 +699,5 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "m") setView(current === "mask" ? "result" : "mask");
 });
 
+await ensureIsolation();
 prepare();

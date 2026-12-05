@@ -10,32 +10,29 @@ export const PY = {
   blurKernel: 15, // blur.kernel_size
 };
 
-// Rechengrößen je Modus. "normal" entspricht der Python-App:
+// Qualitätsstufen. "voll" entspricht der Python-App:
 //   Tiefe 448 × 252 (model.infer_size, Vielfache von 14),
 //   Segmentierung 512 × 288 (segmentation.infer_size, Vielfache von 32),
 //   RVM intern 320 px lange Seite (downsample_ratio 0,25 bei 1280 px),
 //   Tiefe jedes 3. Bild, Segmentierung jedes 2. Bild (performance.*), RVM jedes Bild.
-// "leicht" schaltet sich ein, wenn die Bildrate unter MIN_FPS fällt.
-export const MODES = {
-  normal: {
-    workLongSide: 640,
-    depthLongSide: 448,
-    segLongSide: 512,
-    rvmInternalLongSide: 320,
-    depthEvery: 3,
-    segEvery: 2,
-  },
-  light: {
-    workLongSide: 480,
-    depthLongSide: 336,
-    segLongSide: 384,
-    rvmInternalLongSide: 256,
-    depthEvery: 6,
-    segEvery: 3,
-  },
-};
+// Die kleineren Stufen sind für langsamere Handys: gleiche Rechnung, kleinere Bilder, Tiefe und
+// Segmentierung seltener. Welche Stufe ein Gerät schafft, misst die Seite beim Start (main.js).
+export const LEVELS = [
+  { name: "voll", workLongSide: 640, rvmInternalLongSide: 320, segLongSide: 512, depthLongSide: 448, segEvery: 2, depthEvery: 3 },
+  { name: "mittel", workLongSide: 480, rvmInternalLongSide: 256, segLongSide: 384, depthLongSide: 336, segEvery: 3, depthEvery: 6 },
+  { name: "leicht", workLongSide: 352, rvmInternalLongSide: 192, segLongSide: 256, depthLongSide: 252, segEvery: 4, depthEvery: 10 },
+  { name: "minimal", workLongSide: 256, rvmInternalLongSide: 160, segLongSide: 192, depthLongSide: 196, segEvery: 6, depthEvery: 15 },
+];
 
 export const MIN_FPS = 10;
+// Beim Start wird die größte Stufe gewählt, bei der RVM geschätzt höchstens so lange braucht.
+// Reserve für Kamerabild holen, Übergabe an den Worker, Anzeige und schwankende Last (gemessen auf
+// dem Entwicklungsrechner: rund 10 bis 15 ms pro Bild zusätzlich zu RVM).
+export const RVM_BUDGET_MS = 1000 / (MIN_FPS * 1.6);
+// Segmentierung und Tiefe dürfen den Rechner nur zeitweise belegen: Nach einem Lauf von t ms
+// startet der nächste frühestens nach Faktor × t ms Pause. Auf schnellen Geräten greift das nicht,
+// dort gilt wie in Python jedes 2. bzw. 3. Bild.
+export const PAUSE_FACTOR = { seg: 1, depth: 2 };
 
 // ImageNet-Normierung wie im Hugging-Face-Processor von Depth Anything.
 export const IMAGENET_MEAN = [0.485, 0.456, 0.406];
