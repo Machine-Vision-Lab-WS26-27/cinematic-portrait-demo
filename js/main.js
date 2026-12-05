@@ -72,6 +72,7 @@ const app = {
   level: Math.max(0, fixedLevel),
   autoQuality: fixedLevel < 0,
   levelChangedAt: 0,
+  floorLevel: 0, // beste Stufe, die Auto noch wählen darf (steigt, wenn eine Stufe zu langsam war)
   switching: false,
   haveFrame: false,
   segReady: false,
@@ -83,6 +84,14 @@ const app = {
   lastStats: 0,
   errors: { rvm: 0, seg: 0, depth: 0 },
   warmup: null,
+  live: false, // Live-Ansicht aktiv (Modelle geladen, Kamera gestartet)
+  paused: false, // Seite im Hintergrund oder Kamera wird neu geöffnet
+  resuming: false,
+  wakers: [],
+  lastFrameAt: 0,
+  statsTimer: 0,
+  glLost: false,
+  failNextResume: false, // nur für Tests mit ?test
 };
 
 // Zwischenablagen für die Modelleingaben: Kamerabild in Arbeitsauflösung, daraus verkleinert
@@ -94,8 +103,10 @@ const canvases = Object.fromEntries(
   }),
 );
 
-function showMsg(text) {
+/** Meldung auf der Startseite; info = neutraler Hinweis statt Fehler. */
+function showMsg(text, info = false) {
   el.startMsg.textContent = text;
+  el.startMsg.classList.toggle("info", info);
   el.startMsg.hidden = false;
 }
 
@@ -227,6 +238,20 @@ async function start() {
   el.startMsg.hidden = true;
   // Kamera zuerst und direkt im Tipp-Ereignis anfragen (iOS verlangt eine Nutzeraktion).
   const cameraPromise = TEST ? openTestCamera(el.video) : openCamera(el.video, app.facing);
+  if (app.placement) {
+    // Modelle laufen schon (zurück vom Startbildschirm nach einer Unterbrechung): nur die Kamera
+    // neu öffnen und weitermachen, ohne Download und Messung.
+    try {
+      setCamera(await cameraPromise);
+    } catch (e) {
+      showMsg(cameraText(e));
+      el.startBtn.disabled = false;
+      return;
+    }
+    if (app.glLost) recreateCanvas();
+    goLive();
+    return;
+  }
   if (!app.downloads) {
     app.downloads = fetchFiles(app.manifest, app.paths, onProgress).catch((e) => {
       app.downloads = null;
@@ -268,11 +293,24 @@ async function start() {
     showMsg("Die Modelle ließen sich auf diesem Gerät nicht starten: " + (e?.message ?? e));
     return;
   }
+  app.lastStats = performance.now();
+  app.statsTimer = setInterval(updateStats, 1000);
+  goLive();
+  loop();
+}
+
+/** Live-Ansicht zeigen und die Hauptschleife (wieder) laufen lassen. */
+function goLive() {
+  el.startMsg.hidden = true;
   el.start.hidden = true;
   el.live.hidden = false;
-  app.lastStats = performance.now();
-  setInterval(updateStats, 1000);
-  loop();
+  app.cfg = null; // neu einrichten, setzt auch den RVM-Zustand zurück
+  app.fpsHistory = [];
+  app.levelChangedAt = performance.now();
+  app.lastFrameAt = performance.now();
+  app.live = true;
+  app.paused = false;
+  wakeLoop();
 }
 
 function withTimeout(promise, ms) {
@@ -350,12 +388,15 @@ async function warmUp() {
   const small = sizesFor(vw, vh, LEVELS.length - 1);
   const probeLevel = 2;
   const probe = sizesFor(vw, vh, probeLevel);
-  // Unter realer Last messen: Segmentierung und Tiefe rechnen im zweiten Worker ununterbrochen
-  // nebenher (im Betrieb nur zeitweise, die Schätzung fällt also eher vorsichtig aus).
+  // Unter realer Last messen: Segmentierung und Tiefe rechnen im zweiten Worker nebenher, mit
+  // denselben Pausen wie im Betrieb (PAUSE_FACTOR).
   const aux = app.placement.seg;
   let probing = aux !== rvm;
   const keepBusy = async (name, [w, h]) => {
-    while (probing) await aux.run(name, { rgba: new Uint8ClampedArray(w * h * 4), w, h }).catch(() => {});
+    while (probing) {
+      const r = await aux.run(name, { rgba: new Uint8ClampedArray(w * h * 4), w, h }).catch(() => null);
+      await sleep(r ? PAUSE_FACTOR[name] * r.ms : 100);
+    }
   };
   const background = probing ? [keepBusy("seg", probe.seg), keepBusy("depth", probe.depth)] : [];
   const smallMs = await runRvm(small, 5);
@@ -377,6 +418,8 @@ async function warmUp() {
   setLevel(level);
   const rvmMs = level === probeLevel ? probeMs : await runRvm(sizesFor(vw, vh, level), 2);
   app.warmup = { seconds: (performance.now() - t0) / 1000, smallMs, probeMs, estimate: estimate(level), rvmMs, level };
+  // Für das spätere Hochschalten: RVM-Zeit auf Stufe a in Zeit auf Stufe b umrechnen (Form der Gerade)
+  app.scaleRvm = (ms, from, to) => (ms * estimate(to)) / Math.max(estimate(from), 1e-6);
 }
 
 function setCamera({ stream, facing }) {
@@ -487,8 +530,15 @@ function schedule(name, [w, h]) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function waitVisible() {
-  while (document.hidden) await new Promise((r) => document.addEventListener("visibilitychange", r, { once: true }));
+/** Bis die Live-Ansicht wieder läuft (goLive bzw. resume weckt die Schleife). */
+function waitUntilRunning() {
+  return new Promise((resolve) => app.wakers.push(resolve));
+}
+
+function wakeLoop() {
+  const wakers = app.wakers;
+  app.wakers = [];
+  for (const wake of wakers) wake();
 }
 
 /** Kamerabild holen und Segmentierung bzw. Tiefe anstoßen. Ergebnis: Bild und Eingabe für RVM. */
@@ -535,28 +585,22 @@ async function loop() {
   let frameIndex = 0;
   let job = null;
   for (;;) {
-    if (document.hidden) {
+    // Im Hintergrund, beim Wiederöffnen der Kamera oder auf dem Startbildschirm: das letzte Bild
+    // noch fertig anzeigen und warten, bis es weitergeht.
+    if (app.paused || !app.live || app.glLost) {
       if (job) await finish(job);
       job = null;
-      await waitVisible();
-      // iOS beendet die Kamera oft im Hintergrund
-      const track = app.stream?.getVideoTracks()[0];
-      if (!TEST && (!track || track.readyState === "ended")) {
-        try {
-          setCamera(await openCamera(el.video, app.facing));
-        } catch (e) {
-          toast(cameraText(e), 10000);
-        }
-      }
-      app.cfg = null;
+      await waitUntilRunning();
       continue;
     }
     if (job) {
       const wait = app.stats.rvm.ms - (app.captureMs ?? 0) - 10 - (performance.now() - job.sentAt);
       if (wait > 0) await sleep(wait);
     }
-    seq = await clock.after(seq);
-    if (app.switching) continue;
+    const before = seq;
+    seq = await clock.after(seq, 1000); // höchstens 1 s warten, dann oben neu prüfen
+    if (seq === before || app.switching || app.paused) continue;
+    app.lastFrameAt = performance.now();
     const vw = el.video.videoWidth;
     const vh = el.video.videoHeight;
     if (job && app.cfg?.key !== `${vw}x${vh}:${app.level}`) {
@@ -574,7 +618,7 @@ async function loop() {
 
 let renderQueued = false;
 function requestRender() {
-  if (renderQueued || !app.haveFrame) return;
+  if (renderQueued || !app.haveFrame || app.glLost) return;
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
@@ -593,7 +637,14 @@ function updateStats() {
     app.rates[name] = app.stats[name].n / dt;
     app.stats[name].n = 0;
   }
-  if (!app.haveFrame || document.hidden) return;
+  // Wächter: Kommt trotz laufender Ansicht 3 s lang kein Kamerabild (ohne dass der Browser die
+  // Seite als verborgen gemeldet hat, z. B. Anruf, Kontrollzentrum), Kamera neu öffnen. Auf sehr
+  // langsamen Geräten entsprechend länger warten, RVM allein kann dort fast eine Sekunde brauchen.
+  const stalled = now - app.lastFrameAt > Math.max(3000, 3 * app.stats.rvm.ms + 1000);
+  if (app.live && !app.paused && !app.resuming && !app.switching && stalled) {
+    resume();
+  }
+  if (!app.haveFrame || document.hidden || app.paused || !app.live) return;
   const fps = app.rates.rvm;
   app.fpsHistory.push(fps);
   if (app.fpsHistory.length > 10) app.fpsHistory.shift();
@@ -611,10 +662,20 @@ function updateStats() {
   // Bilder (z. B. bei wenig Licht), hilft eine kleinere Stufe nicht.
   const recent = app.fpsHistory.slice(-5);
   const avg = recent.reduce((a, b) => a + b, 0) / recent.length;
+  const settled = app.autoQuality && recent.length === 5 && now - app.levelChangedAt > 8000;
   const lower = app.level < LEVELS.length - 1;
   const computeBound = app.stats.rvm.ms > 800 / MIN_FPS;
-  if (app.autoQuality && lower && computeBound && recent.length === 5 && now - app.levelChangedAt > 8000 && avg < MIN_FPS) {
+  if (settled && lower && computeBound && avg < MIN_FPS) {
+    app.floorLevel = Math.max(app.floorLevel ?? 0, app.level + 1); // diese Stufe war zu viel
     setLevel(app.level + 1);
+    return;
+  }
+  // Deutlich Luft: eine Stufe hinauf, wenn RVM dort geschätzt im Budget bleibt. Nie zurück auf eine
+  // Stufe, von der wir wegen Langsamkeit herunter mussten, sonst pendelt es hin und her.
+  const higher = app.level > (app.floorLevel ?? 0);
+  if (settled && higher && app.scaleRvm && avg >= MIN_FPS * 1.3) {
+    const next = app.scaleRvm(app.stats.rvm.ms, app.level, app.level - 1);
+    if (next <= RVM_BUDGET_MS) setLevel(app.level - 1);
   }
 }
 
@@ -676,6 +737,125 @@ async function switchCamera() {
   app.switching = false;
   el.switchBtn.disabled = false;
 }
+
+// ---------------------------------------------------------------- Pausieren und Fortsetzen
+//
+// Verlässt man den Browser, pausieren oder beenden Handys die Kamera, und der Browser darf den
+// Grafikkontext verwerfen. Deshalb: beim Verlassen Kamera bewusst schließen (das Kamera-Lämpchen geht
+// aus), beim Zurückkommen neu öffnen und nahtlos weitermachen. Klappt das nicht innerhalb weniger
+// Sekunden, zurück auf den Startbildschirm; "Kamera starten" macht dann ohne Download weiter.
+
+function onHidden() {
+  if (!app.live) return;
+  app.paused = true;
+  stopCamera(app.stream);
+  app.stream = null;
+}
+
+function onVisible() {
+  if (app.live && !document.hidden) resume();
+}
+
+/** Wartet, bis das Video wieder neue Bilder liefert (höchstens ms). */
+function waitForFrame(ms) {
+  return new Promise((resolve) => {
+    const start = el.video.currentTime;
+    let done = false;
+    const end = (ok) => {
+      if (done) return;
+      done = true;
+      clearInterval(poll);
+      resolve(ok);
+    };
+    if ("requestVideoFrameCallback" in el.video) el.video.requestVideoFrameCallback(() => end(true));
+    const poll = setInterval(() => {
+      if (el.video.readyState >= 2 && el.video.currentTime !== start) end(true);
+    }, 100);
+    setTimeout(() => end(false), ms);
+  });
+}
+
+async function reopenCamera() {
+  if (app.failNextResume) {
+    app.failNextResume = false;
+    throw new Error("Test: Kamera lässt sich nicht öffnen");
+  }
+  const track = app.stream?.getVideoTracks()[0];
+  if (track && track.readyState === "live" && !track.muted) {
+    await el.video.play(); // Kamera lief noch, nur das Video stand
+    return;
+  }
+  stopCamera(app.stream);
+  setCamera(TEST ? await openTestCamera(el.video) : await openCamera(el.video, app.facing));
+}
+
+async function resume() {
+  if (!app.live || app.resuming || app.switching) return;
+  app.resuming = true;
+  app.paused = true;
+  try {
+    await withTimeout(reopenCamera(), 8000);
+    if (!(await waitForFrame(4000))) throw new Error("Kamera liefert kein Bild");
+    if (app.glLost) {
+      await sleep(1000); // der Browser stellt den Grafikkontext meist kurz danach wieder her
+      if (app.glLost) recreateCanvas();
+    }
+    goLive();
+  } catch (e) {
+    console.warn("Fortsetzen nicht möglich:", e);
+    backToStart();
+  } finally {
+    app.resuming = false;
+  }
+}
+
+/** Zurück auf den Startbildschirm; die Modelle bleiben geladen. */
+function backToStart() {
+  app.live = false;
+  app.paused = true;
+  stopCamera(app.stream);
+  app.stream = null;
+  el.live.hidden = true;
+  el.start.hidden = false;
+  el.progress.hidden = true;
+  el.startBtn.textContent = "Kamera starten";
+  el.startBtn.disabled = false;
+  showMsg("Die Kamera war unterbrochen. Tippe auf „Kamera starten“, dann geht es ohne neuen Download weiter.", true);
+}
+
+// Grafikkontext verloren (kommt auf Handys im Hintergrund vor): neu aufbauen
+function watchContext(canvas) {
+  canvas.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
+    app.glLost = true;
+  });
+  canvas.addEventListener("webglcontextrestored", () => {
+    app.renderer = new Renderer(canvas);
+    app.segReady = false; // Masken waren im verlorenen Kontext
+    app.cfg = null;
+    app.glLost = false;
+    wakeLoop();
+  });
+}
+
+/** Neue Zeichenfläche, falls der alte Grafikkontext nicht wiederkommt. */
+function recreateCanvas() {
+  const fresh = el.view.cloneNode(false);
+  el.view.replaceWith(fresh);
+  el.view = fresh;
+  watchContext(fresh);
+  app.renderer = new Renderer(fresh);
+  app.segReady = false;
+  app.cfg = null;
+  app.glLost = false;
+}
+
+watchContext(el.view);
+document.addEventListener("visibilitychange", () => (document.hidden ? onHidden() : onVisible()));
+window.addEventListener("pagehide", onHidden);
+window.addEventListener("pageshow", (e) => e.persisted && onVisible());
+// Nur im Testmodus: Hintergrund und Fehler beim Wiederöffnen nachstellen
+if (TEST) window.__demo = { hide: onHidden, show: resume, failNextResume: () => (app.failNextResume = true) };
 
 // ---------------------------------------------------------------- Regler
 

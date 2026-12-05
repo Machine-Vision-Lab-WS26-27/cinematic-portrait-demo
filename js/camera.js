@@ -122,10 +122,16 @@ export class FrameClock {
     if ("requestVideoFrameCallback" in this.video) this.video.requestVideoFrameCallback(this._tick);
     else requestAnimationFrame(this._tick);
   }
-  /** Sofort zurück, wenn seit `seq` schon ein neues Bild kam, sonst beim nächsten. */
-  async after(seq) {
+  /**
+   * Sofort zurück, wenn seit `seq` schon ein neues Bild kam, sonst beim nächsten, spätestens nach
+   * timeoutMs (dann unverändertes seq). So hängt niemand ewig, wenn die Kamera keine Bilder liefert.
+   */
+  async after(seq, timeoutMs = Infinity) {
     if (this.seq > seq) return this.seq;
-    await new Promise((resolve) => this.waiters.push(resolve));
+    await new Promise((resolve) => {
+      this.waiters.push(resolve);
+      if (timeoutMs < Infinity) setTimeout(resolve, timeoutMs);
+    });
     return this.seq;
   }
 }

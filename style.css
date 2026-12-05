@@ -61,6 +61,7 @@ h1 { margin: 0; font: 700 clamp(36px, 9vw, 52px)/1.02 var(--head); }
 .bar { height: 10px; border-radius: 5px; background: var(--chip); overflow: hidden; }
 .fill { height: 100%; width: 0; background: var(--near); transition: width 0.2s; }
 .msg { margin: 0; padding: 12px 14px; border-radius: 10px; background: var(--warn-bg); border: 1px solid var(--near); }
+.msg.info { background: var(--chip); border-color: var(--line); }
 .credits { margin: 8px 0 0; color: var(--soft); font-size: 13px; }
 
 /* ---------- Live ---------- */
